@@ -4,7 +4,20 @@
 
 Turn your Android phone into a wireless webcam for your desktop. Stream locally using WebRTC, with no cloud dependency, subscription, or watermark.
 
-> **Development status:** Active development. Android-to-desktop live video streaming is working and has been tested over Wi-Fi and mobile hotspot. Live Camera Studio and basic camera controls are implemented. OBS integration and the Windows release are still in progress.
+> **v1.0.0 Released!** High-quality zero-copy WebRTC streaming, full remote camera controls, OBS Studio integration (Browser Source with Automatic ON AIR Tally, DroidCam-style HTTP `/video` feed, and Linux Virtual Webcam), and ready-to-install Windows & Android packages.
+
+---
+
+## Download & Install (No Coding Required)
+
+Go to the **[v1.0.0 Releases Page](https://github.com/Ananthuar/mahanaim-cam/releases/latest)** or download directly:
+
+- **Windows Laptop (1-Click Installer):** [MAHANAIM-CAM-Setup-1.0.0.exe](https://github.com/Ananthuar/mahanaim-cam/releases/download/v1.0.0/MAHANAIM-CAM-Setup-1.0.0.exe)
+- **Windows Laptop (Portable, no install):** [MAHANAIM-CAM-Portable-1.0.0.exe](https://github.com/Ananthuar/mahanaim-cam/releases/download/v1.0.0/MAHANAIM-CAM-Portable-1.0.0.exe)
+- **Android Phone:** [MAHANAIM-CAM-1.0.0.apk](https://github.com/Ananthuar/mahanaim-cam/releases/download/v1.0.0/MAHANAIM-CAM-1.0.0.apk)
+- **Linux Desktop:** [MAHANAIM-CAM-1.0.0.AppImage](https://github.com/Ananthuar/mahanaim-cam/releases/download/v1.0.0/MAHANAIM-CAM-1.0.0.AppImage)
+
+📖 **New user or church volunteer?** Read the **[Complete Step-by-Step User Guide](./USER_GUIDE.md)** — covers Windows SmartScreen/Firewall popups, installing on Android, Wi-Fi/Hotspot/USB Tethering setup, adding to OBS Studio, and troubleshooting.
 
 ---
 
