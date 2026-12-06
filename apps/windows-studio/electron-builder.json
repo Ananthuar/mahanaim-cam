@@ -1,0 +1,57 @@
+{
+    "appId": "com.mahanaim.cam.studio",
+    "productName": "MAHANAIM CAM",
+    "copyright": "Copyright © 2026 MAHANAIM CAM",
+    "electronVersion": "30.5.1",
+    "npmRebuild": false,
+    "nodeGypRebuild": false,
+    "directories": {
+        "app": "apps/windows-studio/dist-app",
+        "output": "release/desktop",
+        "buildResources": "apps/windows-studio/resources"
+    },
+    "files": [
+        "dist/**/*",
+        "resources/**/*",
+        "package.json"
+    ],
+    "win": {
+        "target": [
+            {
+                "target": "nsis",
+                "arch": [
+                    "x64"
+                ]
+            },
+            {
+                "target": "portable",
+                "arch": [
+                    "x64"
+                ]
+            }
+        ]
+    },
+    "nsis": {
+        "oneClick": true,
+        "perMachine": false,
+        "createDesktopShortcut": true,
+        "createStartMenuShortcut": true,
+        "shortcutName": "MAHANAIM CAM",
+        "artifactName": "MAHANAIM-CAM-Setup-${version}.exe"
+    },
+    "portable": {
+        "artifactName": "MAHANAIM-CAM-Portable-${version}.exe"
+    },
+    "linux": {
+        "category": "AudioVideo",
+        "target": [
+            {
+                "target": "AppImage",
+                "arch": [
+                    "x64"
+                ]
+            }
+        ],
+        "artifactName": "MAHANAIM-CAM-${version}.AppImage"
+    }
+}

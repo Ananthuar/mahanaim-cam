@@ -12,70 +12,10 @@
         "build": "npm run build:vite && npm run build:electron",
         "build:vite": "vite build",
         "build:electron": "tsc -p tsconfig.main.json --noEmit && esbuild src/main/index.ts src/main/preload.ts --bundle --platform=node --target=node20 --external:electron --outdir=dist/main --sourcemap",
-        "dist:win": "electron-builder --win --x64 --publish never",
-        "dist:linux": "electron-builder --linux --x64 --publish never",
         "test": "vitest run",
         "test:watch": "vitest",
         "lint": "eslint src --ext .ts,.tsx",
         "preview": "vite preview"
-    },
-    "build": {
-        "appId": "com.mahanaim.cam.studio",
-        "productName": "MAHANAIM CAM",
-        "copyright": "Copyright © 2026 MAHANAIM CAM",
-        "npmRebuild": false,
-        "nodeGypRebuild": false,
-        "directories": {
-            "output": "../../release/desktop",
-            "buildResources": "resources"
-        },
-        "files": [
-            "dist/**/*",
-            "resources/**/*",
-            "package.json",
-            "!node_modules/**/*"
-        ],
-        "win": {
-            "icon": "resources/icon.ico",
-            "target": [
-                {
-                    "target": "nsis",
-                    "arch": [
-                        "x64"
-                    ]
-                },
-                {
-                    "target": "portable",
-                    "arch": [
-                        "x64"
-                    ]
-                }
-            ]
-        },
-        "nsis": {
-            "oneClick": true,
-            "perMachine": false,
-            "createDesktopShortcut": true,
-            "createStartMenuShortcut": true,
-            "shortcutName": "MAHANAIM CAM",
-            "artifactName": "MAHANAIM-CAM-Setup-${version}.exe"
-        },
-        "portable": {
-            "artifactName": "MAHANAIM-CAM-Portable-${version}.exe"
-        },
-        "linux": {
-            "icon": "resources/icon.png",
-            "category": "AudioVideo",
-            "target": [
-                {
-                    "target": "AppImage",
-                    "arch": [
-                        "x64"
-                    ]
-                }
-            ],
-            "artifactName": "MAHANAIM-CAM-${version}.AppImage"
-        }
     },
     "devDependencies": {
         "@mahanaim-cam/protocol": "*",
@@ -88,7 +28,6 @@
         "@vitejs/plugin-react": "^4.2.1",
         "concurrently": "^8.2.2",
         "electron": "^30.0.6",
-        "electron-builder": "^24.13.3",
         "jsdom": "^24.0.0",
         "qrcode.react": "^4.2.0",
         "react": "^18.3.1",

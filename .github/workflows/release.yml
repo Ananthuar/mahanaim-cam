@@ -24,8 +24,8 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Run tests
-        run: npm test
+      - name: Build and run tests
+        run: npm run build && npm test
 
       - name: Build Windows Setup & Portable .exe
         run: npm run dist:win

@@ -10,14 +10,16 @@
   "scripts": {
     "dev": "npm run dev --workspace=apps/windows-studio",
     "build": "npm run build --workspace=packages/protocol && npm run build --workspace=apps/windows-studio",
-    "dist:win": "npm run build && npm run dist:win --workspace=apps/windows-studio",
-    "dist:linux": "npm run build && npm run dist:linux --workspace=apps/windows-studio",
+    "stage:desktop": "npm run build && node apps/windows-studio/scripts/stage-dist.mjs",
+    "dist:win": "npm run stage:desktop && electron-builder --config apps/windows-studio/electron-builder.json --win --x64 --publish never",
+    "dist:linux": "npm run stage:desktop && electron-builder --config apps/windows-studio/electron-builder.json --linux --x64 --publish never",
     "test": "npm run test --workspace=packages/protocol --if-present && npm run test --workspace=apps/windows-studio",
     "lint": "eslint . --ext .ts,.tsx"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
+    "electron-builder": "^24.13.3",
     "eslint": "^8.57.0",
     "prettier": "^3.2.5",
     "typescript": "^5.4.5"
