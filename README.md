@@ -34,22 +34,18 @@ The long-term goal is to make the phone camera available in OBS Studio and, thro
 |---|---|
 | Android application | Implemented |
 | Desktop Electron application | Implemented |
-| QR-code device pairing | Working |
-| WebSocket signaling | Working |
-| WebRTC offer/answer negotiation | Working |
-| Android camera streaming | Working |
-| Live desktop video preview | Working |
-| Wi-Fi connectivity | Tested successfully |
-| Mobile hotspot connectivity | Tested successfully |
-| Automatic Live Camera Studio screen | Implemented |
-| Front/rear camera switching | Implemented |
-| Automatic portrait/landscape orientation | Implemented |
-| 480p / 720p / 1080p quality selection | Implemented |
-| Zoom, focus and exposure controls | Planned |
-| Flash/torch control | Planned |
-| Advanced video quality optimization | In progress |
-| OBS live video integration | Planned |
-| USB tethering support | Planned |
+| QR-code & direct IP / USB tether pairing | Working |
+| WebSocket signaling with heartbeat & auto-reconnect | Working |
+| Zero-copy CameraX → WebRTC GPU pipeline | Implemented |
+| High-bitrate LAN encoding (480p / 720p / 1080p, 24/30/60 FPS) | Implemented |
+| Remote camera controls from desktop (DataChannel) | Implemented |
+| Zoom, tap-to-focus, exposure (EV), AE/AWB lock, white balance | Implemented |
+| Flash/torch, video stabilization (EIS), low-light mode | Implemented |
+| Orientation lock (Auto / Landscape / Portrait) | Implemented |
+| Live OBS Browser Source (`http://localhost:8766`) & Clean Feed Projector | Implemented |
+| ON AIR / REC Tally Light on phone + Sanctuary Blackout / Battery Saver | Implemented |
+| Local WebM recording, PNG snapshots, mirror/flip/rotate & framing grid | Implemented |
+| Live phone battery & thermal health telemetry | Implemented |
 | Multiple camera support | Planned |
 
 ---

@@ -1122,3 +1122,362 @@ button:disabled {
         min-height: 40px;
     }
 }
+
+
+/* --------------------------------------------------
+   STUDIO PRO CONTROLS, TALLY, GRID & OBS RELAY
+   -------------------------------------------------- */
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    -webkit-app-region: no-drag;
+}
+
+.tally-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.tally-btn__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+}
+
+.tally-btn--active {
+    background: rgba(239, 102, 114, 0.2);
+    border-color: var(--danger);
+    color: #ff9ba3;
+}
+
+.tally-btn--active .tally-btn__dot {
+    background: var(--danger);
+    box-shadow: 0 0 8px var(--danger);
+}
+
+.studio-toast {
+    position: fixed;
+    top: 62px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 50;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(25, 34, 51, 0.96);
+    border: 1px solid var(--gold);
+    color: var(--gold-light);
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.icon-button {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+}
+
+.icon-button:hover {
+    color: var(--gold);
+    border-color: rgba(210, 179, 108, 0.45);
+}
+
+.device-health {
+    display: block;
+    margin-top: 3px;
+    color: var(--gold-light) !important;
+    font-size: 10px !important;
+}
+
+.titlebar-badges {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.rec-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(239, 102, 114, 0.2);
+    border: 1px solid rgba(239, 102, 114, 0.55);
+    color: #ff9ba3;
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.rec-badge span {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--danger);
+}
+
+.video-card--onair {
+    box-shadow: 0 0 0 2px var(--danger), 0 12px 32px rgba(239, 102, 114, 0.22);
+}
+
+.framing-grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 4;
+}
+
+.framing-grid__v1,
+.framing-grid__v2 {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(255, 255, 255, 0.28);
+}
+
+.framing-grid__v1 { left: 33.333%; }
+.framing-grid__v2 { left: 66.666%; }
+
+.framing-grid__h1,
+.framing-grid__h2 {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: rgba(255, 255, 255, 0.28);
+}
+
+.framing-grid__h1 { top: 33.333%; }
+.framing-grid__h2 { top: 66.666%; }
+
+.framing-grid__cross {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 24px;
+    height: 24px;
+    transform: translate(-50%, -50%);
+    border: 1px solid rgba(210, 179, 108, 0.7);
+    border-radius: 50%;
+}
+
+.focus-reticle {
+    position: absolute;
+    width: 48px;
+    height: 48px;
+    margin-left: -24px;
+    margin-top: -24px;
+    border: 2px solid var(--gold);
+    border-radius: 50%;
+    pointer-events: none;
+    z-index: 6;
+    box-shadow: 0 0 12px rgba(210, 179, 108, 0.6);
+}
+
+.device-label__meta {
+    margin-left: 4px;
+    color: var(--gold-light);
+    font-weight: 600;
+}
+
+.video-toolbar__actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.quick-action--danger {
+    border-color: rgba(239, 102, 114, 0.65) !important;
+    background: rgba(239, 102, 114, 0.16) !important;
+}
+
+.quick-action--danger .quick-action__icon {
+    color: var(--danger);
+}
+
+.remote-btn-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.button--gold {
+    background: var(--gold);
+    color: #0b0f19;
+    border-color: var(--gold);
+    font-weight: 700;
+}
+
+.remote-group {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.chip-row {
+    display: flex;
+    gap: 6px;
+}
+
+.chip-row--wrap {
+    flex-wrap: wrap;
+}
+
+.chip {
+    flex: 1 1 auto;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.chip:hover:not(:disabled) {
+    border-color: rgba(210, 179, 108, 0.45);
+    color: var(--text);
+}
+
+.chip--active {
+    background: var(--teal);
+    border-color: var(--teal-light);
+    color: #ffffff;
+}
+
+.output-status--muted {
+    background: var(--surface-2) !important;
+    color: var(--text-muted) !important;
+}
+
+.output-address__actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+
+/* --------------------------------------------------
+   OBS VIRTUAL CAMERA & SETUP GUIDE MODAL
+   -------------------------------------------------- */
+
+.obs-method {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+}
+
+.vcam-setup-hint {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px;
+}
+
+.vcam-setup-hint small {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+.vcam-setup-hint code {
+    font-size: 10px;
+    color: var(--gold-light);
+    word-break: break-all;
+    cursor: pointer;
+    user-select: text;
+}
+
+.vcam-error {
+    color: var(--danger);
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(5, 8, 15, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+
+.modal-card {
+    width: min(560px, 100%);
+    background: var(--surface);
+    border: 1px solid rgba(210, 179, 108, 0.35);
+    border-radius: 16px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.guide-step {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.guide-step strong {
+    color: var(--gold-light);
+    font-size: 12px;
+}
+
+.guide-step p {
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.guide-step code {
+    background: var(--bg-deep);
+    padding: 2px 5px;
+    border-radius: 5px;
+    color: var(--teal-light);
+    font-size: 11px;
+    user-select: text;
+}

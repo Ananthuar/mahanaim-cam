@@ -1,36 +1,31 @@
 package com.mahanaim.cam
 
+import com.mahanaim.cam.camera.StreamQuality
+import com.mahanaim.cam.network.SdpUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.Assert.*
 
-/**
- * Unit tests for MAHANAIM CAM Android — Milestone 1.
- *
- * Note: Camera, WebRTC, and network functionality require a device/emulator.
- * Those tests will be added in Milestone 2 as instrumented tests.
- */
 class ExampleUnitTest {
-
     @Test
-    fun verifyMilestone1Constants() {
-        // Target resolution check (build constants deferred: just verify math here)
-        val targetWidth = 1280
-        val targetHeight = 720
-        val targetFps = 30
+    fun bitrateHintsAddedToVideoCodecs() {
+        val sdp = listOf(
+            "v=0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 98",
+            "a=rtpmap:96 H264/90000",
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1",
+            "a=rtpmap:98 VP8/90000"
+        ).joinToString("\r\n")
 
-        assertEquals("Target width should be 1280", 1280, targetWidth)
-        assertEquals("Target height should be 720", 720, targetHeight)
-        assertEquals("Target FPS should be 30", 30, targetFps)
+        val tuned = SdpUtils.withBitrateHints(sdp, 6000, 1800, 25000)
+        assertTrue(tuned.contains("a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;x-google-start-bitrate=6000;x-google-min-bitrate=1800;x-google-max-bitrate=25000"))
+        assertTrue(tuned.contains("a=fmtp:98 x-google-start-bitrate=6000;x-google-min-bitrate=1800;x-google-max-bitrate=25000"))
     }
 
     @Test
-    fun verifySignalingPortDefault() {
-        val defaultPort = 8765
-        assertTrue("Signaling port must be in valid range", defaultPort in 1024..65535)
-    }
-
-    @Test
-    fun addition_isCorrect() {
-        assertEquals(4, 2 + 2)
+    fun streamQualityScalesBitrateByFps() {
+        assertEquals(6_000, StreamQuality.HD_720.maxBitrateKbps(30))
+        assertEquals(9_600, StreamQuality.HD_720.maxBitrateKbps(60))
+        assertEquals(12_000, StreamQuality.FHD_1080.maxBitrateKbps(30))
     }
 }

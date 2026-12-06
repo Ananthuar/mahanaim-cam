@@ -1,6 +1,6 @@
 {
   "name": "mahanaim-cam",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "MAHANAIM CAM — Church smartphone webcam application",
   "workspaces": [
@@ -10,6 +10,8 @@
   "scripts": {
     "dev": "npm run dev --workspace=apps/windows-studio",
     "build": "npm run build --workspace=packages/protocol && npm run build --workspace=apps/windows-studio",
+    "dist:win": "npm run build && npm run dist:win --workspace=apps/windows-studio",
+    "dist:linux": "npm run build && npm run dist:linux --workspace=apps/windows-studio",
     "test": "npm run test --workspace=packages/protocol --if-present && npm run test --workspace=apps/windows-studio",
     "lint": "eslint . --ext .ts,.tsx"
   },

@@ -1,9 +1,16 @@
-
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { SignalingMessage } from '@mahanaim-cam/protocol';
 
 import StatusBar from './components/StatusBar';
+import {
+    defaultRemoteCameraState,
+    preferH264Codec,
+    withLanBitrateHints,
+    type RemoteCameraState,
+    type RemoteDeviceStatus,
+    type RemoteEncoderStats,
+} from './lib/webrtcUtils';
 
 interface AppState {
     signalingPort: number;
@@ -35,6 +42,20 @@ const initialStats: StreamStats = {
     framesDecoded: 0,
 };
 
+const WB_LABELS: Record<string, string> = {
+    auto: 'Auto',
+    incandescent: 'Tungsten',
+    fluorescent: 'Fluorescent',
+    daylight: 'Daylight',
+    cloudy: 'Cloudy',
+};
+
+function formatDuration(totalSeconds: number): string {
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export default function App() {
     const [appState, setAppState] = useState<AppState>({
         signalingPort: 8765,
@@ -48,80 +69,481 @@ export default function App() {
 
     const [selectedAddress, setSelectedAddress] = useState('');
     const [copied, setCopied] = useState(false);
+    const [obsCopied, setObsCopied] = useState(false);
+    const [mjpegCopied, setMjpegCopied] = useState(false);
+    const [showObsGuide, setShowObsGuide] = useState(false);
     const [pairedDevice, setPairedDevice] = useState('');
-    const [streamStatus, setStreamStatus] = useState(
-        'Waiting for Android connection'
-    );
+    const [streamStatus, setStreamStatus] = useState('Waiting for Android connection');
+    const [toast, setToast] = useState<string | null>(null);
 
     const [stats, setStats] = useState<StreamStats>(initialStats);
+    const [camera, setCamera] = useState<RemoteCameraState>(defaultRemoteCameraState);
+    const [deviceStatus, setDeviceStatus] = useState<RemoteDeviceStatus | null>(null);
+    const [encoderStats, setEncoderStats] = useState<RemoteEncoderStats | null>(null);
+    const [controlReady, setControlReady] = useState(false);
 
+    // Desktop preview / output adjustments
     const [brightness, setBrightness] = useState(100);
     const [contrast, setContrast] = useState(100);
     const [saturation, setSaturation] = useState(100);
-    const [zoom, setZoom] = useState(1);
+    const [previewZoom, setPreviewZoom] = useState(1);
+    const [mirrorH, setMirrorH] = useState(false);
+    const [flipV, setFlipV] = useState(false);
+    const [rotation, setRotation] = useState(0);
 
-    const [autoReconnect, setAutoReconnect] = useState(false);
+    // Studio helpers
     const [showStats, setShowStats] = useState(true);
+    const [showGrid, setShowGrid] = useState(false);
+    const [onAir, setOnAir] = useState(false);
+    const [isRecording, setIsRecording] = useState(false);
+    const [recordingSeconds, setRecordingSeconds] = useState(0);
+    const [obsViewerCount, setObsViewerCount] = useState(0);
+    const [mjpegClientCount, setMjpegClientCount] = useState(0);
+    const [vcamStatus, setVcamStatus] = useState<VirtualCameraStatus | null>(null);
+    const [focusRing, setFocusRing] = useState<{ x: number; y: number } | null>(null);
 
     const videoRef = useRef<HTMLVideoElement>(null);
     const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
+    const controlChannelRef = useRef<RTCDataChannel | null>(null);
+    const remoteStreamRef = useRef<MediaStream | null>(null);
     const sessionIdRef = useRef<string | null>(null);
     const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+
+    // OBS relay peers (viewerId -> RTCPeerConnection)
+    const obsPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+    const obsViewersRef = useRef<Set<string>>(new Set());
+
+    // Local recording refs
+    const recorderRef = useRef<MediaRecorder | null>(null);
+    const recordedChunksRef = useRef<Blob[]>([]);
 
     const previousBytesRef = useRef(0);
     const previousTimestampRef = useRef(0);
 
+    const showToast = useCallback((message: string) => {
+        setToast(message);
+        window.setTimeout(() => {
+            setToast(current => (current === message ? null : current));
+        }, 2500);
+    }, []);
+
     // --------------------------------------------------
-    // LOAD DESKTOP CONNECTION INFORMATION
+    // PREVIEW / OBS VISUAL TRANSFORMS
     // --------------------------------------------------
+
+    const previewFilter = [
+        `brightness(${brightness}%)`,
+        `contrast(${contrast}%)`,
+        `saturate(${saturation}%)`,
+    ].join(' ');
+
+    const previewTransform = [
+        `scale(${previewZoom * (mirrorH ? -1 : 1)}, ${previewZoom * (flipV ? -1 : 1)})`,
+        rotation !== 0 ? `rotate(${rotation}deg)` : '',
+    ]
+        .filter(Boolean)
+        .join(' ');
+
+    const previewStyleRef = useRef({ filter: previewFilter, transform: previewTransform });
+    previewStyleRef.current = { filter: previewFilter, transform: previewTransform };
 
     useEffect(() => {
-        let active = true;
+        if (!window.mahanaim?.broadcastObsMessage) return;
+        void window.mahanaim.broadcastObsMessage({
+            type: 'STYLE_UPDATE',
+            filter: previewFilter,
+            transform: previewTransform,
+        });
+    }, [previewFilter, previewTransform]);
 
-        async function loadConnectionInfo() {
-            try {
-                const info = await window.mahanaim.getConnectionInfo();
+    // --------------------------------------------------
+    // LOAD / REFRESH DESKTOP CONNECTION INFORMATION
+    // --------------------------------------------------
 
-                if (!active) return;
+    const loadConnectionInfo = useCallback(async () => {
+        if (!window.mahanaim?.getConnectionInfo) {
+            setAppState(prev => ({ ...prev, loading: false }));
+            return;
+        }
+        try {
+            const info = await window.mahanaim.getConnectionInfo();
+            setAppState(prev => ({
+                ...prev,
+                signalingPort: info.signalingPort,
+                obsSourcePort: info.obsSourcePort,
+                signalingRunning: info.signalingRunning,
+                lanAddresses: info.lanAddresses,
+                loading: false,
+                error: null,
+            }));
+            setSelectedAddress(prev =>
+                prev && info.lanAddresses.includes(prev) ? prev : info.lanAddresses[0] ?? ''
+            );
+        } catch (error) {
+            console.error('[Renderer] Connection information failed:', error);
+            setAppState(prev => ({
+                ...prev,
+                loading: false,
+                error: 'Unable to retrieve desktop connection information.',
+            }));
+        }
+    }, []);
 
-                setAppState(prev => ({
-                    ...prev,
-                    signalingPort: info.signalingPort,
-                    obsSourcePort: info.obsSourcePort,
-                    signalingRunning: info.signalingRunning,
-                    lanAddresses: info.lanAddresses,
-                    loading: false,
-                    error: null,
-                }));
+    useEffect(() => {
+        void loadConnectionInfo();
+    }, [loadConnectionInfo]);
 
-                setSelectedAddress(info.lanAddresses[0] ?? '');
-            } catch (error) {
-                if (!active) return;
+    // --------------------------------------------------
+    // SEND REMOTE CAMERA COMMANDS & TALLY TO PHONE
+    // --------------------------------------------------
 
-                console.error('[Renderer] Connection information failed:', error);
+    const sendCameraCommand = useCallback((action: string, value?: unknown) => {
+        const channel = controlChannelRef.current;
+        if (!channel || channel.readyState !== 'open') return;
+        try {
+            channel.send(JSON.stringify({ type: 'cmd', action, value }));
+        } catch (error) {
+            console.warn('[Control] Command send failed:', error);
+        }
+    }, []);
 
-                setAppState(prev => ({
-                    ...prev,
-                    loading: false,
-                    error: 'Unable to retrieve desktop connection information.',
-                }));
-            }
+    const sendTally = useCallback((nextOnAir: boolean, nextRecording: boolean) => {
+        const channel = controlChannelRef.current;
+        if (!channel || channel.readyState !== 'open') return;
+        try {
+            channel.send(JSON.stringify({ type: 'tally', onAir: nextOnAir, recording: nextRecording }));
+        } catch {
+            // Ignore transient channel errors.
+        }
+    }, []);
+
+    useEffect(() => {
+        if (controlReady) {
+            sendTally(onAir, isRecording);
+        }
+    }, [controlReady, onAir, isRecording, sendTally]);
+
+    // --------------------------------------------------
+    // OBS BROWSER SOURCE WEBRTC RELAY
+    // --------------------------------------------------
+
+    const closeObsPeer = useCallback((viewerId: string) => {
+        const pc = obsPeersRef.current.get(viewerId);
+        if (pc) {
+            pc.onicecandidate = null;
+            pc.onconnectionstatechange = null;
+            pc.close();
+            obsPeersRef.current.delete(viewerId);
+        }
+    }, []);
+
+    const closeAllObsPeers = useCallback(() => {
+        for (const viewerId of [...obsPeersRef.current.keys()]) {
+            closeObsPeer(viewerId);
+        }
+        if (window.mahanaim?.broadcastObsMessage) {
+            void window.mahanaim.broadcastObsMessage({ type: 'STREAM_STOPPED' });
+        }
+    }, [closeObsPeer]);
+
+    const publishStreamToObsViewer = useCallback(async (viewerId: string, stream: MediaStream) => {
+        if (!window.mahanaim?.sendObsMessage) return;
+        closeObsPeer(viewerId);
+
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        obsPeersRef.current.set(viewerId, pc);
+
+        for (const track of stream.getVideoTracks()) {
+            pc.addTrack(track, stream);
         }
 
-        loadConnectionInfo();
+        pc.onicecandidate = event => {
+            if (!event.candidate) return;
+            void window.mahanaim.sendObsMessage(viewerId, {
+                type: 'ICE_CANDIDATE',
+                candidate: event.candidate.candidate,
+                sdpMid: event.candidate.sdpMid,
+                sdpMLineIndex: event.candidate.sdpMLineIndex,
+            });
+        };
+
+        try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await window.mahanaim.sendObsMessage(viewerId, {
+                type: 'SDP_OFFER',
+                sdp: offer.sdp ?? '',
+            });
+            await window.mahanaim.sendObsMessage(viewerId, {
+                type: 'STYLE_UPDATE',
+                filter: previewStyleRef.current.filter,
+                transform: previewStyleRef.current.transform,
+            });
+        } catch (error) {
+            console.warn('[OBS Relay] Failed to publish to viewer:', viewerId, error);
+            closeObsPeer(viewerId);
+        }
+    }, [closeObsPeer]);
+
+    useEffect(() => {
+        if (!window.mahanaim?.onObsSignal) return;
+
+        // Sync any already-open OBS viewers on mount.
+        if (window.mahanaim.getObsViewers) {
+            void window.mahanaim.getObsViewers().then(viewers => {
+                viewers.forEach(id => obsViewersRef.current.add(id));
+                setObsViewerCount(obsViewersRef.current.size);
+            });
+        }
+        if (window.mahanaim.getObsMjpegCount) {
+            void window.mahanaim.getObsMjpegCount().then(setMjpegClientCount);
+        }
+        if (window.mahanaim.getVirtualCameraStatus) {
+            void window.mahanaim.getVirtualCameraStatus().then(setVcamStatus);
+        }
+
+        const unsubscribeVcam = window.mahanaim.onVirtualCameraStatus
+            ? window.mahanaim.onVirtualCameraStatus(setVcamStatus)
+            : () => {};
+
+        const unsubscribe = window.mahanaim.onObsSignal(async signal => {
+            switch (signal.type) {
+                case 'VIEWER_JOINED': {
+                    obsViewersRef.current.add(signal.viewerId);
+                    setObsViewerCount(obsViewersRef.current.size);
+                    if (remoteStreamRef.current) {
+                        await publishStreamToObsViewer(signal.viewerId, remoteStreamRef.current);
+                    }
+                    break;
+                }
+                case 'VIEWER_LEFT': {
+                    obsViewersRef.current.delete(signal.viewerId);
+                    setObsViewerCount(obsViewersRef.current.size);
+                    closeObsPeer(signal.viewerId);
+                    break;
+                }
+                case 'OBS_TALLY': {
+                    if (typeof signal.active === 'boolean') {
+                        setOnAir(signal.active);
+                    }
+                    break;
+                }
+                case 'MJPEG_CLIENTS_CHANGED': {
+                    setMjpegClientCount(signal.mjpegClientCount ?? 0);
+                    break;
+                }
+                case 'SDP_ANSWER': {
+                    const pc = obsPeersRef.current.get(signal.viewerId);
+                    if (pc && signal.sdp) {
+                        try {
+                            await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+                        } catch (error) {
+                            console.warn('[OBS Relay] Answer failed:', error);
+                        }
+                    }
+                    break;
+                }
+                case 'ICE_CANDIDATE': {
+                    const pc = obsPeersRef.current.get(signal.viewerId);
+                    if (pc && signal.candidate) {
+                        try {
+                            await pc.addIceCandidate({
+                                candidate: signal.candidate,
+                                sdpMid: signal.sdpMid ?? undefined,
+                                sdpMLineIndex: signal.sdpMLineIndex ?? undefined,
+                            });
+                        } catch {
+                            // Ignore late ICE candidates.
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        });
 
         return () => {
-            active = false;
+            unsubscribe();
+            unsubscribeVcam();
         };
+    }, [closeObsPeer, publishStreamToObsViewer]);
+
+    // --------------------------------------------------
+    // ON-DEMAND JPEG FRAME PUMP FOR OBS /video & VIRTUAL CAMERA
+    // --------------------------------------------------
+
+    const isStreaming = Boolean(pairedDevice);
+    const framePumpActive = isStreaming && (mjpegClientCount > 0 || Boolean(vcamStatus?.running));
+
+    useEffect(() => {
+        if (!framePumpActive || !window.mahanaim?.pushObsFrame) return;
+
+        let cancelled = false;
+        let encoding = false;
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+
+        const timer = window.setInterval(() => {
+            if (cancelled || encoding || !ctx) return;
+            const video = videoRef.current;
+            if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+            const swap = rotation % 180 !== 0;
+            const targetW = swap ? video.videoHeight : video.videoWidth;
+            const targetH = swap ? video.videoWidth : video.videoHeight;
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+            }
+
+            ctx.save();
+            ctx.filter = previewStyleRef.current.filter;
+            ctx.translate(canvas.width / 2, canvas.height / 2);
+            if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
+            ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
+            ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
+            ctx.restore();
+
+            encoding = true;
+            canvas.toBlob(
+                async blob => {
+                    try {
+                        if (blob && !cancelled) {
+                            const buf = await blob.arrayBuffer();
+                            window.mahanaim.pushObsFrame(new Uint8Array(buf));
+                        }
+                    } finally {
+                        encoding = false;
+                    }
+                },
+                'image/jpeg',
+                0.88
+            );
+        }, 33);
+
+        return () => {
+            cancelled = true;
+            window.clearInterval(timer);
+        };
+    }, [framePumpActive, mirrorH, flipV, rotation]);
+
+    // --------------------------------------------------
+    // LOCAL RECORDING & SNAPSHOT
+    // --------------------------------------------------
+
+    const stopRecording = useCallback(() => {
+        const recorder = recorderRef.current;
+        if (recorder && recorder.state !== 'inactive') {
+            recorder.stop();
+        }
+        recorderRef.current = null;
+        setIsRecording(false);
+        setRecordingSeconds(0);
     }, []);
+
+    const toggleRecording = useCallback(() => {
+        if (isRecording) {
+            stopRecording();
+            return;
+        }
+        const stream = remoteStreamRef.current;
+        if (!stream || typeof MediaRecorder === 'undefined') {
+            showToast('Recording unavailable');
+            return;
+        }
+
+        const mimeType = [
+            'video/webm;codecs=vp9',
+            'video/webm;codecs=h264',
+            'video/webm;codecs=vp8',
+            'video/webm',
+        ].find(type => MediaRecorder.isTypeSupported(type));
+
+        try {
+            recordedChunksRef.current = [];
+            const recorder = new MediaRecorder(stream, {
+                mimeType,
+                videoBitsPerSecond: 8_000_000,
+            });
+            recorder.ondataavailable = event => {
+                if (event.data.size > 0) recordedChunksRef.current.push(event.data);
+            };
+            recorder.onstop = () => {
+                const blob = new Blob(recordedChunksRef.current, { type: mimeType ?? 'video/webm' });
+                const url = URL.createObjectURL(blob);
+                const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `mahanaim-cam-${timestamp}.webm`;
+                link.click();
+                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+                showToast('Recording saved (.webm)');
+            };
+            recorder.start(1000);
+            recorderRef.current = recorder;
+            setIsRecording(true);
+            setRecordingSeconds(0);
+            showToast('Recording started');
+        } catch (error) {
+            console.error('[Recorder] Failed to start:', error);
+            showToast('Unable to start recording');
+        }
+    }, [isRecording, showToast, stopRecording]);
+
+    useEffect(() => {
+        if (!isRecording) return;
+        const timer = window.setInterval(() => {
+            setRecordingSeconds(s => s + 1);
+        }, 1000);
+        return () => window.clearInterval(timer);
+    }, [isRecording]);
+
+    const captureSnapshot = useCallback(() => {
+        const video = videoRef.current;
+        if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+            showToast('No video frame to capture');
+            return;
+        }
+        const canvas = document.createElement('canvas');
+        const swap = rotation % 180 !== 0;
+        canvas.width = swap ? video.videoHeight : video.videoWidth;
+        canvas.height = swap ? video.videoWidth : video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.filter = previewFilter;
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
+        ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
+        ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
+
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const link = document.createElement('a');
+        link.href = canvas.toDataURL('image/png');
+        link.download = `mahanaim-snapshot-${timestamp}.png`;
+        link.click();
+        showToast('Snapshot saved (.png)');
+    }, [flipV, mirrorH, previewFilter, rotation, showToast]);
 
     // --------------------------------------------------
     // CLOSE WEBRTC
     // --------------------------------------------------
 
-    function closeWebRTC() {
-        const peerConnection = peerConnectionRef.current;
+    const closeWebRTC = useCallback(() => {
+        stopRecording();
+        closeAllObsPeers();
 
+        if (controlChannelRef.current) {
+            controlChannelRef.current.onopen = null;
+            controlChannelRef.current.onclose = null;
+            controlChannelRef.current.onmessage = null;
+            controlChannelRef.current.close();
+            controlChannelRef.current = null;
+        }
+        setControlReady(false);
+
+        const peerConnection = peerConnectionRef.current;
         if (peerConnection) {
             peerConnection.ontrack = null;
             peerConnection.onicecandidate = null;
@@ -130,42 +552,61 @@ export default function App() {
         }
 
         peerConnectionRef.current = null;
+        remoteStreamRef.current = null;
         sessionIdRef.current = null;
         pendingIceCandidatesRef.current = [];
-
         previousBytesRef.current = 0;
         previousTimestampRef.current = 0;
 
         setStats(initialStats);
+        setCamera(defaultRemoteCameraState);
+        setDeviceStatus(null);
+        setEncoderStats(null);
 
         if (videoRef.current) {
             videoRef.current.srcObject = null;
         }
-    }
+    }, [closeAllObsPeers, stopRecording]);
 
     // --------------------------------------------------
     // START WEBRTC
     // --------------------------------------------------
 
-    async function startWebRTC(sessionId: string) {
+    const startWebRTC = useCallback(async (sessionId: string) => {
         try {
-            console.log('[WebRTC] Starting session:', sessionId);
-
             closeWebRTC();
-
             sessionIdRef.current = sessionId;
 
-            const peerConnection = new RTCPeerConnection({
-                iceServers: [],
-            });
-
+            const peerConnection = new RTCPeerConnection({ iceServers: [] });
             peerConnectionRef.current = peerConnection;
 
-            peerConnection.ontrack = event => {
-                console.log('[WebRTC] Remote video track received');
+            // Bidirectional control channel for remote camera controls & tally.
+            const controlChannel = peerConnection.createDataChannel('control', { ordered: true });
+            controlChannelRef.current = controlChannel;
 
-                const stream = event.streams[0] ??
-                    new MediaStream([event.track]);
+            controlChannel.onopen = () => {
+                setControlReady(true);
+                controlChannel.send(JSON.stringify({ type: 'cmd', action: 'requestState' }));
+            };
+            controlChannel.onclose = () => {
+                setControlReady(false);
+            };
+            controlChannel.onmessage = event => {
+                try {
+                    const data = JSON.parse(String(event.data));
+                    if (data.type === 'state') {
+                        if (data.camera) setCamera(prev => ({ ...prev, ...data.camera }));
+                        if (data.device) setDeviceStatus(data.device);
+                        if (data.stats) setEncoderStats(data.stats);
+                    }
+                } catch {
+                    // Ignore malformed state payloads.
+                }
+            };
+
+            peerConnection.ontrack = event => {
+                const stream = event.streams[0] ?? new MediaStream([event.track]);
+                remoteStreamRef.current = stream;
 
                 if (videoRef.current) {
                     videoRef.current.srcObject = stream;
@@ -174,13 +615,16 @@ export default function App() {
                     });
                 }
 
+                // Publish live track to all waiting OBS Browser Source viewers.
+                for (const viewerId of obsViewersRef.current) {
+                    void publishStreamToObsViewer(viewerId, stream);
+                }
+
                 setStreamStatus('Receiving camera stream');
             };
 
             peerConnection.onicecandidate = event => {
-                if (!event.candidate) return;
-
-                if (sessionIdRef.current !== sessionId) return;
+                if (!event.candidate || sessionIdRef.current !== sessionId) return;
 
                 const message: SignalingMessage = {
                     type: 'ICE_CANDIDATE',
@@ -189,23 +633,11 @@ export default function App() {
                     sdpMid: event.candidate.sdpMid ?? '',
                     sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
                 };
-
-                void window.mahanaim.sendSignalingMessage(message)
-                    .then(sent => {
-                        if (!sent) {
-                            console.warn('[WebRTC] ICE candidate was not sent');
-                        }
-                    })
-                    .catch(error => {
-                        console.error('[WebRTC] ICE send failed:', error);
-                    });
+                void window.mahanaim.sendSignalingMessage(message);
             };
 
             peerConnection.onconnectionstatechange = () => {
                 const state = peerConnection.connectionState;
-
-                console.log('[WebRTC] Connection state:', state);
-
                 switch (state) {
                     case 'connected':
                         setStreamStatus('Video connection established');
@@ -225,137 +657,99 @@ export default function App() {
                 }
             };
 
-            peerConnection.addTransceiver('video', {
-                direction: 'recvonly',
-            });
+            const transceiver = peerConnection.addTransceiver('video', { direction: 'recvonly' });
+            preferH264Codec(transceiver);
 
             const offer = await peerConnection.createOffer();
-
             await peerConnection.setLocalDescription(offer);
 
             if (sessionIdRef.current !== sessionId) return;
 
+            const tunedSdp = withLanBitrateHints(offer.sdp ?? '');
             const message: SignalingMessage = {
                 type: 'SDP_OFFER',
                 sessionId,
-                sdp: offer.sdp ?? '',
+                sdp: tunedSdp,
             };
 
             const sent = await window.mahanaim.sendSignalingMessage(message);
-
-            if (!sent) {
-                throw new Error('Unable to send WebRTC offer.');
-            }
+            if (!sent) throw new Error('Unable to send WebRTC offer.');
 
             setStreamStatus('Waiting for Android video response...');
-
         } catch (error) {
             console.error('[WebRTC] Failed to start:', error);
             setStreamStatus('Unable to start video connection');
         }
-    }
+    }, [closeWebRTC, publishStreamToObsViewer]);
 
     // --------------------------------------------------
     // ANDROID SIGNALING MESSAGES
     // --------------------------------------------------
 
     useEffect(() => {
+        if (!window.mahanaim?.onSignalingMessage) return;
+
         const unsubscribe = window.mahanaim.onSignalingMessage(
             async (message: SignalingMessage) => {
-                console.log('[Renderer] Signaling:', message.type);
-
                 switch (message.type) {
                     case 'PAIR_REQUEST': {
                         setPairedDevice(message.deviceName);
-
-                        setAppState(prev => ({
-                            ...prev,
-                            connectedDevices: 1,
-                        }));
-
+                        setAppState(prev => ({ ...prev, connectedDevices: 1 }));
                         setStreamStatus('Android paired. Preparing video...');
-
                         break;
                     }
-
                     case 'PAIR_ACCEPT': {
                         setStreamStatus('Pairing successful. Starting WebRTC...');
                         await startWebRTC(message.sessionId);
                         break;
                     }
-
                     case 'SDP_ANSWER': {
                         const peerConnection = peerConnectionRef.current;
-
-                        if (
-                            !peerConnection ||
-                            message.sessionId !== sessionIdRef.current
-                        ) {
-                            return;
-                        }
-
+                        if (!peerConnection || message.sessionId !== sessionIdRef.current) return;
                         try {
                             await peerConnection.setRemoteDescription({
                                 type: 'answer',
-                                sdp: message.sdp,
+                                sdp: withLanBitrateHints(message.sdp),
                             });
-
                             const pending = pendingIceCandidatesRef.current;
                             pendingIceCandidatesRef.current = [];
-
                             for (const candidate of pending) {
                                 await peerConnection.addIceCandidate(candidate);
                             }
-
                             setStreamStatus('WebRTC answer received. Connecting...');
                         } catch (error) {
                             console.error('[WebRTC] SDP answer failed:', error);
                             setStreamStatus('Failed to process video response');
                         }
-
                         break;
                     }
-
                     case 'ICE_CANDIDATE': {
                         if (message.sessionId !== sessionIdRef.current) return;
-
                         const candidate: RTCIceCandidateInit = {
                             candidate: message.candidate,
                             sdpMid: message.sdpMid,
                             sdpMLineIndex: message.sdpMLineIndex,
                         };
-
                         const peerConnection = peerConnectionRef.current;
-
                         if (!peerConnection || !peerConnection.remoteDescription) {
                             pendingIceCandidatesRef.current.push(candidate);
                             break;
                         }
-
                         try {
                             await peerConnection.addIceCandidate(candidate);
                         } catch (error) {
                             console.error('[WebRTC] ICE candidate failed:', error);
                         }
-
                         break;
                     }
-
                     case 'SESSION_END': {
                         if (message.sessionId !== sessionIdRef.current) return;
-
                         closeWebRTC();
                         setPairedDevice('');
-
-                        setAppState(prev => ({
-                            ...prev,
-                            connectedDevices: 0,
-                        }));
-
+                        setAppState(prev => ({ ...prev, connectedDevices: 0 }));
                         setStreamStatus('Android disconnected');
                         break;
                     }
-
                     default:
                         break;
                 }
@@ -363,7 +757,7 @@ export default function App() {
         );
 
         return unsubscribe;
-    }, []);
+    }, [closeWebRTC, startWebRTC]);
 
     // --------------------------------------------------
     // WEBRTC RECEIVER STATISTICS
@@ -372,36 +766,22 @@ export default function App() {
     useEffect(() => {
         const timer = window.setInterval(async () => {
             const connection = peerConnectionRef.current;
-
-            if (!connection || connection.connectionState !== 'connected') {
-                return;
-            }
+            if (!connection || connection.connectionState !== 'connected') return;
 
             try {
                 const report = await connection.getStats();
-
                 let receivedBytes = 0;
                 let timestamp = 0;
-
-                const nextStats: StreamStats = {
-                    ...initialStats,
-                };
+                const nextStats: StreamStats = { ...initialStats };
 
                 report.forEach(stat => {
-                    if (
-                        stat.type === 'inbound-rtp' &&
-                        stat.kind === 'video' &&
-                        !stat.isRemote
-                    ) {
+                    if (stat.type === 'inbound-rtp' && stat.kind === 'video' && !stat.isRemote) {
                         nextStats.width = stat.frameWidth ?? 0;
                         nextStats.height = stat.frameHeight ?? 0;
                         nextStats.fps = stat.framesPerSecond ?? 0;
                         nextStats.packetsLost = stat.packetsLost ?? 0;
-                        nextStats.jitter = stat.jitter
-                            ? stat.jitter * 1000
-                            : 0;
+                        nextStats.jitter = stat.jitter ? stat.jitter * 1000 : 0;
                         nextStats.framesDecoded = stat.framesDecoded ?? 0;
-
                         receivedBytes = stat.bytesReceived ?? 0;
                         timestamp = stat.timestamp ?? 0;
                     }
@@ -410,40 +790,53 @@ export default function App() {
                 if (previousTimestampRef.current > 0 && timestamp > previousTimestampRef.current) {
                     const elapsed = (timestamp - previousTimestampRef.current) / 1000;
                     const byteDifference = receivedBytes - previousBytesRef.current;
-
-                    nextStats.bitrate = Math.max(
-                        0,
-                        Math.round((byteDifference * 8) / elapsed / 1000)
-                    );
+                    nextStats.bitrate = Math.max(0, Math.round((byteDifference * 8) / elapsed / 1000));
                 }
 
                 previousBytesRef.current = receivedBytes;
                 previousTimestampRef.current = timestamp;
-
                 setStats(nextStats);
-            } catch (error) {
-                console.warn('[WebRTC] Statistics unavailable:', error);
+            } catch {
+                // Ignore transient stats errors.
             }
         }, 1000);
 
         return () => window.clearInterval(timer);
     }, []);
 
-    // --------------------------------------------------
-    // COMPONENT CLEANUP
-    // --------------------------------------------------
-
     useEffect(() => {
         return () => closeWebRTC();
-    }, []);
+    }, [closeWebRTC]);
 
     // --------------------------------------------------
-    // QR CODE
+    // CLICK-TO-FOCUS ON DESKTOP MONITOR
+    // --------------------------------------------------
+
+    function handleVideoClick(event: React.MouseEvent<HTMLDivElement>) {
+        if (!controlReady || !videoRef.current) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const relX = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+        const relY = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+        const targetX = mirrorH ? 1 - relX : relX;
+        const targetY = flipV ? 1 - relY : relY;
+
+        setFocusRing({ x: relX * 100, y: relY * 100 });
+        window.setTimeout(() => setFocusRing(null), 1200);
+        sendCameraCommand('focusAt', { x: targetX, y: targetY });
+    }
+
+    // --------------------------------------------------
+    // QR CODE & HELPERS
     // --------------------------------------------------
 
     const connectionUrl = selectedAddress
         ? `ws://${selectedAddress}:${appState.signalingPort}`
         : '';
+
+    const obsUrl = `http://localhost:${appState.obsSourcePort}?fit=cover&bg=transparent`;
+    const mjpegUrl = `http://localhost:${appState.obsSourcePort}/video`;
 
     const pairingPayload = connectionUrl
         ? JSON.stringify({
@@ -453,39 +846,28 @@ export default function App() {
         })
         : '';
 
-    async function copyConnectionAddress() {
-        if (!connectionUrl) return;
-
+    async function copyText(text: string, onSuccess: () => void) {
+        if (!text) return;
         try {
-            await navigator.clipboard.writeText(connectionUrl);
-            setCopied(true);
-
-            window.setTimeout(() => setCopied(false), 2000);
+            await navigator.clipboard.writeText(text);
+            onSuccess();
         } catch (error) {
             console.error('[Renderer] Clipboard copy failed:', error);
         }
     }
 
-    // --------------------------------------------------
-    // PREVIEW ADJUSTMENTS
-    // --------------------------------------------------
-
-    const previewFilter = [
-        `brightness(${brightness}%)`,
-        `contrast(${contrast}%)`,
-        `saturate(${saturation}%)`,
-    ].join(' ');
-
-    const previewTransform = `scale(${zoom})`;
-
     function resetAdjustments() {
         setBrightness(100);
         setContrast(100);
         setSaturation(100);
-        setZoom(1);
+        setPreviewZoom(1);
+        setMirrorH(false);
+        setFlipV(false);
+        setRotation(0);
     }
 
-    const isStreaming = Boolean(pairedDevice);
+    const zoomPresets = [1, 2, 3, 5].filter(z => z <= Math.max(1, camera.maxZoom));
+    const evValue = camera.exposureIndex * camera.exposureStep;
 
     // --------------------------------------------------
     // UI
@@ -493,9 +875,7 @@ export default function App() {
 
     return (
         <div className="app-layout">
-
             {/* TOP HEADER */}
-
             <header className="app-header">
                 <div className="brand">
                     <div className="brand__mark">✦</div>
@@ -506,33 +886,51 @@ export default function App() {
                 </div>
 
                 <div className="header-center">
-                    <span className="header-center__dot" />
-                    {isStreaming ? 'CAMERA CONNECTED' : 'READY TO CONNECT'}
+                    <span
+                        className="header-center__dot"
+                        style={{ background: onAir ? 'var(--danger)' : isStreaming ? 'var(--success)' : 'var(--gold)' }}
+                    />
+                    {onAir ? 'ON AIR' : isStreaming ? 'CAMERA CONNECTED' : 'READY TO CONNECT'}
                 </div>
 
-                <div className="header-version">v0.2.0</div>
+                <div className="header-actions">
+                    <button
+                        className={`tally-btn ${onAir ? 'tally-btn--active' : ''}`}
+                        onClick={() => setOnAir(v => !v)}
+                        disabled={!isStreaming}
+                        title="Light up red ON AIR tally border on the phone"
+                    >
+                        <span className="tally-btn__dot" />
+                        {onAir ? 'ON AIR' : 'Tally OFF'}
+                    </button>
+                    <div className="header-version">v1.0.0</div>
+                </div>
             </header>
 
+            {toast && <div className="studio-toast">{toast}</div>}
+
             {/* THREE-PANEL WORKSPACE */}
-
             <main className="studio-layout">
-
                 {/* LEFT: CONNECTION MANAGER */}
-
                 <aside className="panel connection-panel">
-
                     <div className="panel-heading">
                         <div>
                             <span className="eyebrow">CONNECTION</span>
                             <h2>Connection manager</h2>
                         </div>
-                        <span className="heading-icon">⌁</span>
+                        <button
+                            className="icon-button"
+                            onClick={() => void loadConnectionInfo()}
+                            title="Refresh network interfaces (Wi-Fi / USB Tethering)"
+                        >
+                            ↻
+                        </button>
                     </div>
 
                     <div className="connection-mode">
                         <span className="connection-mode__icon">⌁</span>
                         <div>
-                            <strong>Wi-Fi connection</strong>
+                            <strong>Wi-Fi / USB Tether</strong>
                             <small>Local network</small>
                         </div>
                         <span className="mode-indicator">●</span>
@@ -574,51 +972,51 @@ export default function App() {
                         {appState.loading ? (
                             <div className="qr-placeholder">Loading...</div>
                         ) : appState.error ? (
-                            <div className="qr-placeholder qr-placeholder--error">
-                                {appState.error}
-                            </div>
+                            <div className="qr-placeholder qr-placeholder--error">{appState.error}</div>
                         ) : appState.signalingRunning && pairingPayload ? (
                             <div className="qr-code">
-                                <QRCodeSVG
-                                    value={pairingPayload}
-                                    size={184}
-                                    level="M"
-                                    includeMargin
-                                />
+                                <QRCodeSVG value={pairingPayload} size={172} level="M" includeMargin />
                             </div>
                         ) : (
-                            <div className="qr-placeholder">
-                                Desktop signaling server unavailable.
-                            </div>
+                            <div className="qr-placeholder">Desktop signaling server unavailable.</div>
                         )}
 
-                        <p>Open MAHANAIM CAM on your Android phone and scan this code.</p>
+                        <p>Scan with MAHANAIM CAM on Android or enter the address above.</p>
 
                         <button
                             className="button button--secondary button--full"
-                            onClick={copyConnectionAddress}
+                            onClick={() => copyText(connectionUrl, () => {
+                                setCopied(true);
+                                window.setTimeout(() => setCopied(false), 2000);
+                            })}
                             disabled={!connectionUrl}
                         >
                             {copied ? '✓ Copied' : 'Copy connection address'}
                         </button>
                     </div>
 
-                    <div className="connected-device">
+                    <div className="connected-device" data-testid="device-panel">
                         <span className="eyebrow">CONNECTED DEVICE</span>
 
                         {isStreaming ? (
                             <div className="device-info">
                                 <div className="device-avatar">▣</div>
-                                <div>
+                                <div style={{ minWidth: 0, flex: 1 }}>
                                     <strong>{pairedDevice}</strong>
                                     <small>{streamStatus}</small>
+                                    {deviceStatus && deviceStatus.battery >= 0 && (
+                                        <small className="device-health">
+                                            🔋 {deviceStatus.battery}%{deviceStatus.charging ? '⚡' : ''} · {Math.round(deviceStatus.temperatureC)}°C
+                                            {deviceStatus.thermal !== 'Normal' ? ` · ${deviceStatus.thermal}` : ''}
+                                        </small>
+                                    )}
                                 </div>
                                 <span className="device-online" />
                             </div>
                         ) : (
                             <div className="device-empty">
                                 <span>▣</span>
-                                <p>No phone connected yet</p>
+                                <p>Waiting for Android connection</p>
                             </div>
                         )}
                     </div>
@@ -630,24 +1028,33 @@ export default function App() {
                 </aside>
 
                 {/* CENTRE: LIVE STUDIO */}
-
                 <section className="studio-center">
-
                     <div className="studio-titlebar">
                         <div>
                             <span className="eyebrow">PRODUCTION MONITOR</span>
                             <h1>Live Studio</h1>
                         </div>
 
-                        <div className={`live-badge ${isStreaming ? 'live-badge--active' : ''}`}>
-                            <span />
-                            {isStreaming ? 'LIVE STREAMING' : 'STANDBY'}
+                        <div className="titlebar-badges">
+                            {isRecording && (
+                                <div className="rec-badge">
+                                    <span />
+                                    REC {formatDuration(recordingSeconds)}
+                                </div>
+                            )}
+                            <div className={`live-badge ${isStreaming ? 'live-badge--active' : ''}`}>
+                                <span />
+                                {onAir ? 'ON AIR' : isStreaming ? 'LIVE STREAMING' : 'STANDBY'}
+                            </div>
                         </div>
                     </div>
 
-                    <div className="video-card">
-
-                        <div className="video-viewport">
+                    <div className={`video-card ${onAir ? 'video-card--onair' : ''}`}>
+                        <div
+                            className="video-viewport"
+                            onClick={handleVideoClick}
+                            title={controlReady ? 'Click anywhere to focus phone camera' : undefined}
+                        >
                             <video
                                 ref={videoRef}
                                 autoPlay
@@ -666,15 +1073,28 @@ export default function App() {
                                     <div className="placeholder-symbol">✦</div>
                                     <h2>MAHANAIM CAM</h2>
                                     <p>Your phone camera will appear here.</p>
-
                                     <div className="placeholder-instruction">
                                         Scan the QR code on the left to connect your phone.
                                     </div>
-
-                                    {appState.error && (
-                                        <p className="error-message">{appState.error}</p>
-                                    )}
+                                    {appState.error && <p className="error-message">{appState.error}</p>}
                                 </div>
+                            )}
+
+                            {isStreaming && showGrid && (
+                                <div className="framing-grid" aria-hidden="true">
+                                    <span className="framing-grid__v1" />
+                                    <span className="framing-grid__v2" />
+                                    <span className="framing-grid__h1" />
+                                    <span className="framing-grid__h2" />
+                                    <span className="framing-grid__cross" />
+                                </div>
+                            )}
+
+                            {focusRing && (
+                                <div
+                                    className="focus-reticle"
+                                    style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
+                                />
                             )}
 
                             {isStreaming && (
@@ -683,23 +1103,37 @@ export default function App() {
                                         <div className="device-label">
                                             <span className="device-online" />
                                             {pairedDevice}
+                                            {deviceStatus && deviceStatus.battery >= 0 && (
+                                                <span className="device-label__meta">
+                                                    · {deviceStatus.battery}%{deviceStatus.charging ? '⚡' : ''}
+                                                </span>
+                                            )}
                                         </div>
-                                        <div className="video-state">
-                                            {streamStatus}
-                                        </div>
+                                        <div className="video-state">{streamStatus}</div>
                                     </div>
 
                                     {showStats && (
                                         <div className="stats-overlay">
-                                            <div className="stats-overlay__title">
-                                                LIVE STREAM STATS
+                                            <div className="stats-overlay__title">LIVE STREAM STATS</div>
+                                            <div>
+                                                Resolution: {stats.width || '—'} × {stats.height || '—'}
                                             </div>
-                                            <div>Resolution: {stats.width || '—'} × {stats.height || '—'}</div>
                                             <div>Frame rate: {stats.fps.toFixed(1)} FPS</div>
-                                            <div>Bitrate: {stats.bitrate} kbps</div>
+                                            <div>
+                                                Bitrate:{' '}
+                                                {stats.bitrate >= 1000
+                                                    ? `${(stats.bitrate / 1000).toFixed(2)} Mbps`
+                                                    : `${stats.bitrate} kbps`}
+                                            </div>
+                                            {encoderStats?.codec && <div>Codec: {encoderStats.codec}</div>}
                                             <div>Packets lost: {stats.packetsLost}</div>
                                             <div>Jitter: {stats.jitter.toFixed(1)} ms</div>
-                                            <div>Frames decoded: {stats.framesDecoded}</div>
+                                            {encoderStats?.qualityLimitation &&
+                                                encoderStats.qualityLimitation !== 'none' && (
+                                                    <div style={{ color: 'var(--gold)' }}>
+                                                        Limit: {encoderStats.qualityLimitation}
+                                                    </div>
+                                                )}
                                         </div>
                                     )}
                                 </>
@@ -709,179 +1143,491 @@ export default function App() {
                         <div className="video-toolbar">
                             <div className="video-toolbar__left">
                                 <span className="toolbar-indicator" />
-                                <span>{isStreaming ? 'Receiving video over WebRTC' : 'Waiting for video source'}</span>
+                                <span>
+                                    {isStreaming
+                                        ? controlReady
+                                            ? 'WebRTC live · Click monitor to focus phone'
+                                            : 'Receiving video over WebRTC'
+                                        : 'Waiting for video source'}
+                                </span>
                             </div>
 
-                            <button
-                                className="text-button"
-                                onClick={() => setShowStats(value => !value)}
-                            >
-                                {showStats ? 'Hide stats' : 'Show stats'}
-                            </button>
+                            <div className="video-toolbar__actions">
+                                {camera.focusLocked && (
+                                    <button
+                                        className="text-button"
+                                        onClick={() => sendCameraCommand('resetFocus')}
+                                    >
+                                        Reset AF
+                                    </button>
+                                )}
+                                <button
+                                    className="text-button"
+                                    onClick={() => setShowGrid(v => !v)}
+                                >
+                                    {showGrid ? 'Hide grid' : 'Grid'}
+                                </button>
+                                <button
+                                    className="text-button"
+                                    onClick={() => setShowStats(value => !value)}
+                                >
+                                    {showStats ? 'Hide stats' : 'Show stats'}
+                                </button>
+                            </div>
                         </div>
                     </div>
 
                     {/* QUICK ACTIONS */}
-
                     <div className="quick-actions panel">
                         <div className="panel-heading">
                             <div>
-                                <span className="eyebrow">WORKSPACE</span>
+                                <span className="eyebrow">STUDIO TOOLS</span>
                                 <h2>Quick actions</h2>
                             </div>
                         </div>
 
                         <div className="quick-actions__grid">
                             <button
+                                className={`quick-action ${isRecording ? 'quick-action--danger' : ''}`}
+                                onClick={toggleRecording}
+                                disabled={!isStreaming}
+                            >
+                                <span className="quick-action__icon">{isRecording ? '■' : '●'}</span>
+                                <strong>{isRecording ? 'Stop REC' : 'Record'}</strong>
+                                <small>{isRecording ? formatDuration(recordingSeconds) : 'Save WebM video'}</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={captureSnapshot}
+                                disabled={!isStreaming}
+                            >
+                                <span className="quick-action__icon">◎</span>
+                                <strong>Snapshot</strong>
+                                <small>Save PNG frame</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={() => void window.mahanaim?.openProjectorWindow?.()}
+                            >
+                                <span className="quick-action__icon">⬚</span>
+                                <strong>Clean feed</strong>
+                                <small>Projector / pop-out</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={() => setMirrorH(v => !v)}
+                                disabled={!isStreaming}
+                            >
+                                <span className="quick-action__icon">⇄</span>
+                                <strong>{mirrorH ? 'Unmirror' : 'Mirror H'}</strong>
+                                <small>Flip horizontally</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={() => setRotation(r => (r + 90) % 360)}
+                                disabled={!isStreaming}
+                            >
+                                <span className="quick-action__icon">⟳</span>
+                                <strong>Rotate {rotation}°</strong>
+                                <small>90° step rotation</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={() => setFlipV(v => !v)}
+                                disabled={!isStreaming}
+                            >
+                                <span className="quick-action__icon">⇅</span>
+                                <strong>{flipV ? 'Unflip V' : 'Flip V'}</strong>
+                                <small>Invert vertically</small>
+                            </button>
+
+                            <button
+                                className="quick-action"
+                                onClick={() => setShowGrid(v => !v)}
+                            >
+                                <span className="quick-action__icon">⊞</span>
+                                <strong>Framing grid</strong>
+                                <small>{showGrid ? 'Rule of thirds ON' : 'Rule of thirds OFF'}</small>
+                            </button>
+
+                            <button
                                 className="quick-action"
                                 onClick={resetAdjustments}
                             >
                                 <span className="quick-action__icon">⟲</span>
-                                <strong>Reset preview</strong>
-                                <small>Restore adjustments</small>
-                            </button>
-
-                            <button
-                                className="quick-action"
-                                onClick={() => setShowStats(value => !value)}
-                            >
-                                <span className="quick-action__icon">▤</span>
-                                <strong>Stream stats</strong>
-                                <small>{showStats ? 'Hide overlay' : 'Show overlay'}</small>
-                            </button>
-
-                            <button
-                                className="quick-action"
-                                onClick={() => setZoom(value => Math.min(2, value + 0.1))}
-                                disabled={!isStreaming}
-                            >
-                                <span className="quick-action__icon">⌕</span>
-                                <strong>Preview zoom</strong>
-                                <small>Desktop preview only</small>
-                            </button>
-
-                            <button
-                                className="quick-action"
-                                onClick={() => setZoom(1)}
-                                disabled={!isStreaming}
-                            >
-                                <span className="quick-action__icon">⊙</span>
-                                <strong>Fit preview</strong>
-                                <small>Return to normal view</small>
+                                <strong>Reset view</strong>
+                                <small>Restore look</small>
                             </button>
                         </div>
                     </div>
                 </section>
 
-                {/* RIGHT: VIDEO ADJUSTMENTS */}
-
+                {/* RIGHT: REMOTE CAMERA + IMAGE + OBS */}
                 <aside className="right-panel">
+                    {/* REMOTE PHONE CAMERA CONTROLS */}
+                    <section className="panel camera-panel">
+                        <div className="panel-heading">
+                            <div>
+                                <span className="eyebrow">REMOTE HARDWARE</span>
+                                <h2>Phone camera</h2>
+                            </div>
+                            <span className={`output-status ${controlReady ? '' : 'output-status--muted'}`}>
+                                {controlReady ? 'LINKED' : 'OFFLINE'}
+                            </span>
+                        </div>
 
+                        <div className="remote-btn-row">
+                            <button
+                                className="button button--secondary"
+                                disabled={!controlReady || !camera.canSwitch}
+                                onClick={() => sendCameraCommand('switchCamera')}
+                            >
+                                ⇄ {camera.front ? 'Front' : 'Rear'}
+                            </button>
+                            <button
+                                className={`button ${camera.torch ? 'button--gold' : 'button--secondary'}`}
+                                disabled={!controlReady || !camera.hasFlash}
+                                onClick={() => sendCameraCommand('setTorch', !camera.torch)}
+                            >
+                                ☀ {camera.torch ? 'Torch ON' : 'Torch'}
+                            </button>
+                        </div>
+
+                        {/* Hardware Zoom */}
+                        <div className="adjustment-slider">
+                            <div className="adjustment-slider__heading">
+                                <label>Optical / Digital Zoom</label>
+                                <span>{camera.zoom.toFixed(1)}×</span>
+                            </div>
+                            <input
+                                type="range"
+                                min={camera.minZoom}
+                                max={Math.max(camera.minZoom + 0.1, camera.maxZoom)}
+                                step={0.1}
+                                value={camera.zoom}
+                                disabled={!controlReady || camera.maxZoom <= 1.05}
+                                onChange={e => sendCameraCommand('setZoom', Number(e.target.value))}
+                            />
+                            {zoomPresets.length > 1 && (
+                                <div className="chip-row">
+                                    {zoomPresets.map(z => (
+                                        <button
+                                            key={z}
+                                            className={`chip ${Math.abs(camera.zoom - z) < 0.15 ? 'chip--active' : ''}`}
+                                            disabled={!controlReady}
+                                            onClick={() => sendCameraCommand('setZoom', z)}
+                                        >
+                                            {z}×
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Quality & FPS */}
+                        <div className="remote-group">
+                            <span className="eyebrow">RESOLUTION & FPS</span>
+                            <div className="chip-row">
+                                {['480p', '720p', '1080p'].map(q => (
+                                    <button
+                                        key={q}
+                                        className={`chip ${camera.quality === q ? 'chip--active' : ''}`}
+                                        disabled={!controlReady}
+                                        onClick={() => sendCameraCommand('setQuality', q)}
+                                    >
+                                        {q}
+                                    </button>
+                                ))}
+                            </div>
+                            {camera.supportedFps.length > 1 && (
+                                <div className="chip-row">
+                                    {camera.supportedFps.map(fps => (
+                                        <button
+                                            key={fps}
+                                            className={`chip ${camera.fps === fps ? 'chip--active' : ''}`}
+                                            disabled={!controlReady}
+                                            onClick={() => sendCameraCommand('setFps', fps)}
+                                        >
+                                            {fps} FPS
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Exposure & Locks */}
+                        {camera.exposureMin < camera.exposureMax && (
+                            <div className="adjustment-slider">
+                                <div className="adjustment-slider__heading">
+                                    <label>Exposure (EV)</label>
+                                    <span>{evValue >= 0 ? `+${evValue.toFixed(1)}` : evValue.toFixed(1)}</span>
+                                </div>
+                                <input
+                                    type="range"
+                                    min={camera.exposureMin}
+                                    max={camera.exposureMax}
+                                    step={1}
+                                    value={camera.exposureIndex}
+                                    disabled={!controlReady}
+                                    onChange={e => sendCameraCommand('setExposure', Number(e.target.value))}
+                                />
+                            </div>
+                        )}
+
+                        {/* White Balance */}
+                        <div className="remote-group">
+                            <span className="eyebrow">WHITE BALANCE</span>
+                            <div className="chip-row chip-row--wrap">
+                                {camera.supportedWhiteBalance.map(wb => (
+                                    <button
+                                        key={wb}
+                                        className={`chip ${camera.whiteBalance === wb ? 'chip--active' : ''}`}
+                                        disabled={!controlReady}
+                                        onClick={() => sendCameraCommand('setWhiteBalance', wb)}
+                                    >
+                                        {WB_LABELS[wb] ?? wb}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Pro toggles */}
+                        <div className="remote-group">
+                            <span className="eyebrow">CHURCH PRO CONTROLS</span>
+                            <div className="chip-row chip-row--wrap">
+                                <button
+                                    className={`chip ${camera.aeLock ? 'chip--active' : ''}`}
+                                    disabled={!controlReady}
+                                    onClick={() => sendCameraCommand('setAeLock', !camera.aeLock)}
+                                >
+                                    AE Lock
+                                </button>
+                                <button
+                                    className={`chip ${camera.awbLock ? 'chip--active' : ''}`}
+                                    disabled={!controlReady}
+                                    onClick={() => sendCameraCommand('setAwbLock', !camera.awbLock)}
+                                >
+                                    WB Lock
+                                </button>
+                                {camera.stabilizationSupported && (
+                                    <button
+                                        className={`chip ${camera.stabilization ? 'chip--active' : ''}`}
+                                        disabled={!controlReady}
+                                        onClick={() => sendCameraCommand('setStabilization', !camera.stabilization)}
+                                    >
+                                        EIS
+                                    </button>
+                                )}
+                                <button
+                                    className={`chip ${camera.lowLight ? 'chip--active' : ''}`}
+                                    disabled={!controlReady}
+                                    onClick={() => sendCameraCommand('setLowLight', !camera.lowLight)}
+                                >
+                                    Low-Light
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Orientation Lock */}
+                        <div className="remote-group">
+                            <span className="eyebrow">ORIENTATION LOCK</span>
+                            <div className="chip-row">
+                                {['auto', 'landscape', 'portrait'].map(mode => (
+                                    <button
+                                        key={mode}
+                                        className={`chip ${camera.orientationLock === mode ? 'chip--active' : ''}`}
+                                        disabled={!controlReady}
+                                        onClick={() => sendCameraCommand('setOrientationLock', mode)}
+                                    >
+                                        {mode.charAt(0).toUpperCase() + mode.slice(1)}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    </section>
+
+                    {/* COLOR & PREVIEW ADJUST */}
                     <section className="panel adjustment-panel">
                         <div className="panel-heading">
                             <div>
-                                <span className="eyebrow">IMAGE</span>
+                                <span className="eyebrow">COLOR & MONITOR</span>
                                 <h2>Video adjust</h2>
                             </div>
                             <span className="heading-icon">☷</span>
                         </div>
 
-                        <p className="panel-description">
-                            Adjust the desktop monitor preview.
-                        </p>
+                        <AdjustmentSlider label="Brightness" value={brightness} min={50} max={150} onChange={setBrightness} />
+                        <AdjustmentSlider label="Contrast" value={contrast} min={50} max={150} onChange={setContrast} />
+                        <AdjustmentSlider label="Saturation" value={saturation} min={0} max={200} onChange={setSaturation} />
 
-                        <AdjustmentSlider
-                            label="Brightness"
-                            value={brightness}
-                            min={50}
-                            max={150}
-                            onChange={setBrightness}
-                        />
+                        <div className="adjustment-slider">
+                            <div className="adjustment-slider__heading">
+                                <label>Digital Crop</label>
+                                <span>{previewZoom.toFixed(1)}×</span>
+                            </div>
+                            <input
+                                type="range"
+                                min={1}
+                                max={2}
+                                step={0.05}
+                                value={previewZoom}
+                                onChange={e => setPreviewZoom(Number(e.target.value))}
+                            />
+                        </div>
 
-                        <AdjustmentSlider
-                            label="Contrast"
-                            value={contrast}
-                            min={50}
-                            max={150}
-                            onChange={setContrast}
-                        />
-
-                        <AdjustmentSlider
-                            label="Saturation"
-                            value={saturation}
-                            min={0}
-                            max={200}
-                            onChange={setSaturation}
-                        />
-
-                        <button
-                            className="text-button adjustment-reset"
-                            onClick={resetAdjustments}
-                        >
+                        <button className="text-button adjustment-reset" onClick={resetAdjustments}>
                             Reset adjustments
                         </button>
-
-                        <div className="preview-only-note">
-                            These adjustments affect only the desktop preview.
-                        </div>
                     </section>
 
-                    <section className="panel camera-panel">
-                        <div className="panel-heading">
-                            <div>
-                                <span className="eyebrow">DEVICE</span>
-                                <h2>Camera controls</h2>
-                            </div>
-                        </div>
-
-                        <div className="camera-control-grid">
-                            <div className="camera-control">
-                                <span>✥</span>
-                                <strong>Pan</strong>
-                                <small>Coming soon</small>
-                            </div>
-                            <div className="camera-control">
-                                <span>⌕</span>
-                                <strong>Zoom</strong>
-                                <small>Phone control</small>
-                            </div>
-                            <div className="camera-control">
-                                <span>⊙</span>
-                                <strong>Focus</strong>
-                                <small>Coming soon</small>
-                            </div>
-                        </div>
-
-                        <div className="control-note">
-                            Camera hardware controls will be sent to the connected Android device in a later update.
-                        </div>
-                    </section>
-
+                    {/* OBS & OUTPUT SETTINGS */}
                     <section className="panel output-panel">
                         <div className="panel-heading">
                             <div>
-                                <span className="eyebrow">INTEGRATION</span>
-                                <h2>Output settings</h2>
+                                <span className="eyebrow">OBS STUDIO INTEGRATION</span>
+                                <h2>OBS & Virtual Cam</h2>
+                            </div>
+                            <button
+                                className="text-button"
+                                onClick={() => setShowObsGuide(true)}
+                            >
+                                Setup guide
+                            </button>
+                        </div>
+
+                        {/* Method 1: Native Virtual Camera (DroidCam-style V4L2 on Linux) */}
+                        <div className="obs-method">
+                            <div className="output-item">
+                                <div>
+                                    <strong>Virtual Webcam</strong>
+                                    <small>
+                                        {vcamStatus?.running
+                                            ? `Active on ${vcamStatus.activeDevice}`
+                                            : vcamStatus?.devices?.length
+                                              ? `Ready (${vcamStatus.devices[0].label})`
+                                              : vcamStatus?.platform === 'linux'
+                                                ? 'Needs v4l2loopback device'
+                                                : 'Use Browser / Media Source'}
+                                    </small>
+                                </div>
+                                <span
+                                    className={`output-status ${vcamStatus?.running ? '' : 'output-status--muted'}`}
+                                >
+                                    {vcamStatus?.running ? 'ON' : 'OFF'}
+                                </span>
+                            </div>
+
+                            {vcamStatus?.platform === 'linux' && (
+                                <div className="output-address__actions">
+                                    <button
+                                        className={`button ${vcamStatus.running ? 'button--danger' : 'button--gold'}`}
+                                        disabled={!vcamStatus.running && vcamStatus.devices.length === 0}
+                                        onClick={async () => {
+                                            if (vcamStatus.running) {
+                                                const next = await window.mahanaim.stopVirtualCamera();
+                                                setVcamStatus(next);
+                                                showToast('Virtual Camera stopped');
+                                            } else {
+                                                const next = await window.mahanaim.startVirtualCamera();
+                                                setVcamStatus(next);
+                                                showToast(
+                                                    next.running
+                                                        ? `Virtual Camera live on ${next.activeDevice}`
+                                                        : next.error ?? 'Unable to start Virtual Camera'
+                                                );
+                                            }
+                                        }}
+                                    >
+                                        {vcamStatus.running ? 'Stop Virtual Cam' : 'Start Virtual Cam'}
+                                    </button>
+                                    <button
+                                        className="button button--secondary"
+                                        onClick={async () => {
+                                            const next = await window.mahanaim.getVirtualCameraStatus();
+                                            setVcamStatus(next);
+                                            showToast(
+                                                next.devices.length > 0
+                                                    ? `Found ${next.devices[0].path}`
+                                                    : 'No v4l2loopback device found'
+                                            );
+                                        }}
+                                    >
+                                        ↻ Detect
+                                    </button>
+                                </div>
+                            )}
+
+                            {vcamStatus?.platform === 'linux' && vcamStatus.devices.length === 0 && (
+                                <div className="vcam-setup-hint">
+                                    <small>Run once in terminal to add a &quot;MAHANAIM CAM&quot; webcam:</small>
+                                    <code
+                                        onClick={() =>
+                                            copyText(vcamStatus.setupCommand, () =>
+                                                showToast('Copied v4l2loopback command')
+                                            )
+                                        }
+                                        title="Click to copy command"
+                                    >
+                                        {vcamStatus.setupCommand}
+                                    </code>
+                                </div>
+                            )}
+
+                            {vcamStatus?.error && <div className="vcam-error">{vcamStatus.error}</div>}
+                        </div>
+
+                        {/* Method 2: OBS Browser Source (WebRTC + Auto-Tally) */}
+                        <div className="output-address">
+                            <div className="output-item" style={{ marginBottom: 6 }}>
+                                <span className="eyebrow">OBS BROWSER SOURCE (WEBRTC + AUTO-TALLY)</span>
+                                <span className="output-status">{obsViewerCount > 0 ? `${obsViewerCount} LIVE` : 'READY'}</span>
+                            </div>
+                            <code>{obsUrl}</code>
+                            <div className="output-address__actions">
+                                <button
+                                    className="button button--secondary"
+                                    onClick={() => copyText(obsUrl, () => {
+                                        setObsCopied(true);
+                                        window.setTimeout(() => setObsCopied(false), 2000);
+                                    })}
+                                >
+                                    {obsCopied ? '✓ Copied' : 'Copy Browser URL'}
+                                </button>
+                                <button
+                                    className="button button--secondary"
+                                    onClick={() => void window.mahanaim?.openProjectorWindow?.()}
+                                >
+                                    Open Projector
+                                </button>
                             </div>
                         </div>
 
-                        <div className="output-item">
-                            <div>
-                                <strong>OBS source server</strong>
-                                <small>localhost:{appState.obsSourcePort}</small>
+                        {/* Method 3: DroidCam-style HTTP MJPEG Stream (OBS Media Source) */}
+                        <div className="output-address">
+                            <div className="output-item" style={{ marginBottom: 6 }}>
+                                <span className="eyebrow">OBS MEDIA SOURCE (HTTP VIDEO FEED)</span>
+                                <span
+                                    className={`output-status ${mjpegClientCount > 0 ? '' : 'output-status--muted'}`}
+                                >
+                                    {mjpegClientCount > 0 ? `${mjpegClientCount} LIVE` : 'READY'}
+                                </span>
                             </div>
-                            <span className="output-status">READY</span>
-                        </div>
-
-                        <div className="output-item">
-                            <div>
-                                <strong>Auto reconnect</strong>
-                                <small>Interface preference only</small>
-                            </div>
-                            <Toggle
-                                checked={autoReconnect}
-                                onChange={setAutoReconnect}
-                            />
+                            <code>{mjpegUrl}</code>
+                            <button
+                                className="button button--secondary button--full"
+                                style={{ marginTop: 8 }}
+                                onClick={() => copyText(mjpegUrl, () => {
+                                    setMjpegCopied(true);
+                                    window.setTimeout(() => setMjpegCopied(false), 2000);
+                                })}
+                            >
+                                {mjpegCopied ? '✓ Copied' : 'Copy Media Source URL'}
+                            </button>
                         </div>
 
                         <div className="output-item">
@@ -889,18 +1635,11 @@ export default function App() {
                                 <strong>Show stream stats</strong>
                                 <small>Monitor overlay</small>
                             </div>
-                            <Toggle
-                                checked={showStats}
-                                onChange={setShowStats}
-                            />
-                        </div>
-
-                        <div className="output-address">
-                            <span className="eyebrow">OBS BROWSER SOURCE</span>
-                            <code>http://localhost:{appState.obsSourcePort}</code>
+                            <Toggle checked={showStats} onChange={setShowStats} />
                         </div>
                     </section>
 
+                    {/* SESSION */}
                     <section className="panel session-panel">
                         <div className="eyebrow">SESSION</div>
                         <div className="session-state">
@@ -913,24 +1652,16 @@ export default function App() {
                                 className="button button--danger button--full"
                                 onClick={() => {
                                     const sessionId = sessionIdRef.current;
-
                                     if (sessionId) {
-                                        const message: SignalingMessage = {
+                                        void window.mahanaim.sendSignalingMessage({
                                             type: 'SESSION_END',
                                             sessionId,
-                                        };
-
-                                        void window.mahanaim.sendSignalingMessage(message);
+                                        });
                                     }
-
                                     closeWebRTC();
                                     setPairedDevice('');
-
-                                    setAppState(prev => ({
-                                        ...prev,
-                                        connectedDevices: 0,
-                                    }));
-
+                                    setOnAir(false);
+                                    setAppState(prev => ({ ...prev, connectedDevices: 0 }));
                                     setStreamStatus('Session ended');
                                 }}
                             >
@@ -942,13 +1673,63 @@ export default function App() {
             </main>
 
             {/* BOTTOM STATUS BAR */}
-
             <StatusBar
                 signalingPort={appState.signalingPort}
                 obsSourcePort={appState.obsSourcePort}
                 signalingRunning={appState.signalingRunning}
                 connectedDevices={appState.connectedDevices}
             />
+
+            {/* OBS STUDIO SETUP GUIDE MODAL */}
+            {showObsGuide && (
+                <div className="modal-backdrop" onClick={() => setShowObsGuide(false)}>
+                    <div className="modal-card" onClick={e => e.stopPropagation()}>
+                        <div className="panel-heading">
+                            <div>
+                                <span className="eyebrow">OBS STUDIO INTEGRATION</span>
+                                <h2>Add MAHANAIM CAM to OBS Studio</h2>
+                            </div>
+                            <button className="icon-button" onClick={() => setShowObsGuide(false)}>
+                                ✕
+                            </button>
+                        </div>
+
+                        <div className="guide-step">
+                            <strong>Option 1 — Browser Source (Recommended · Lowest Latency + Auto-Tally)</strong>
+                            <p>
+                                In OBS Studio, click <b>+</b> → <b>Browser</b> → paste{' '}
+                                <code>{obsUrl}</code>, set Width <b>1920</b> × Height <b>1080</b>.
+                                When OBS switches to this scene, your phone&apos;s red <b>ON AIR</b> tally lights up automatically.
+                            </p>
+                        </div>
+
+                        <div className="guide-step">
+                            <strong>Option 2 — Media Source (DroidCam-style HTTP Video Feed)</strong>
+                            <p>
+                                In OBS Studio, click <b>+</b> → <b>Media Source</b> → uncheck{' '}
+                                <b>Local File</b> → set Input to <code>{mjpegUrl}</code>.
+                                Works on Windows, Linux, and macOS with zero plugins.
+                            </p>
+                        </div>
+
+                        <div className="guide-step">
+                            <strong>Option 3 — Native Virtual Webcam (Linux V4L2)</strong>
+                            <p>
+                                Run <code>{vcamStatus?.setupCommand ?? 'sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="MAHANAIM CAM"'}</code> once,
+                                click <b>Start Virtual Cam</b> in Studio, then in OBS add{' '}
+                                <b>Video Capture Device (V4L2)</b> and pick <b>MAHANAIM CAM</b> (also works in Zoom, Meet, and Teams).
+                            </p>
+                        </div>
+
+                        <button
+                            className="button button--gold button--full"
+                            onClick={() => setShowObsGuide(false)}
+                        >
+                            Got it
+                        </button>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
@@ -976,7 +1757,6 @@ function AdjustmentSlider({
                 <label>{label}</label>
                 <span>{value}%</span>
             </div>
-
             <input
                 type="range"
                 min={min}

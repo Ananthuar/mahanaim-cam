@@ -1,4 +1,26 @@
 import * as http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+
+export interface ObsSignalMessage {
+    viewerId: string;
+    type:
+        | 'VIEWER_JOINED'
+        | 'VIEWER_LEFT'
+        | 'SDP_OFFER'
+        | 'SDP_ANSWER'
+        | 'ICE_CANDIDATE'
+        | 'STYLE_UPDATE'
+        | 'OBS_TALLY'
+        | 'MJPEG_CLIENTS_CHANGED';
+    sdp?: string;
+    candidate?: string;
+    sdpMid?: string | null;
+    sdpMLineIndex?: number | null;
+    filter?: string;
+    transform?: string;
+    active?: boolean;
+    mjpegClientCount?: number;
+}
 
 const OBS_SOURCE_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -8,72 +30,331 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
   <title>MAHANAIM CAM — OBS Source</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body {
-      width: 1280px; height: 720px;
-      background: #0d0f14;
+    html, body {
+      width: 100%; height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+    #video-container {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    #remote-video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    #standby {
+      position: fixed;
+      inset: 0;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      font-family: -apple-system, 'Segoe UI', sans-serif;
+      background: radial-gradient(circle at 50% 35%, #162235, #0b0f19 72%);
       color: #8b93a8;
-      overflow: hidden;
+      text-align: center;
+      gap: 10px;
     }
-    .icon { font-size: 64px; margin-bottom: 16px; opacity: 0.3; }
-    .title { font-size: 18px; font-weight: 600; color: #f0f2f7; margin-bottom: 8px; }
-    .subtitle { font-size: 13px; opacity: 0.7; }
-    #video-container {
-      position: absolute;
-      top: 0; left: 0;
-      width: 100%; height: 100%;
-      display: none;
-    }
-    #video-container video {
-      width: 100%; height: 100%;
-      object-fit: contain;
-      background: #000;
-    }
-    .placeholder { text-align: center; }
+    .mark { font-size: 38px; color: #d2b36c; opacity: 0.85; }
+    .title { font-size: 20px; font-weight: 700; letter-spacing: 1.5px; color: #f4f5f7; }
+    .subtitle { font-size: 13px; color: #8fa0b5; }
   </style>
 </head>
 <body>
-  <!-- TODO(milestone-3): Replace this placeholder with WebRTC video element.
-       The video element will receive the stream from the Electron peer connection. -->
   <div id="video-container">
     <video id="remote-video" autoplay playsinline muted></video>
   </div>
-  <div class="placeholder">
-    <div class="icon">📡</div>
-    <div class="title">MAHANAIM CAM — OBS Source</div>
-    <div class="subtitle">Waiting for stream… (Milestone 1 placeholder)</div>
+  <div id="standby">
+    <div class="mark">✦</div>
+    <div class="title">MAHANAIM CAM</div>
+    <div class="subtitle" id="status-text">Waiting for camera stream…</div>
   </div>
   <script>
-    // TODO(milestone-3): Connect to WebRTC peer via signaling and display
-    // the remote video track in #remote-video.
-    console.log('[OBS Source] Loaded — no WebRTC in Milestone 1');
+    (function () {
+      const params = new URLSearchParams(location.search);
+      const video = document.getElementById('remote-video');
+      const container = document.getElementById('video-container');
+      const standby = document.getElementById('standby');
+      const statusText = document.getElementById('status-text');
+
+      const transparentStandby = params.get('bg') === 'transparent' || params.get('standby') === '0';
+      if (params.get('fit') === 'cover') {
+        video.style.objectFit = 'cover';
+      }
+      if (transparentStandby) {
+        standby.style.display = 'none';
+      }
+
+      let ws = null;
+      let pc = null;
+      let reconnectTimer = null;
+
+      function showStandby(text) {
+        container.style.display = 'none';
+        if (!transparentStandby) {
+          standby.style.display = 'flex';
+          statusText.textContent = text;
+        }
+        if (video.srcObject) video.srcObject = null;
+      }
+
+      function showVideo(stream) {
+        video.srcObject = stream;
+        video.play().catch(function () {});
+        standby.style.display = 'none';
+        container.style.display = 'flex';
+      }
+
+      function closePeer() {
+        if (pc) {
+          pc.ontrack = null;
+          pc.onicecandidate = null;
+          pc.onconnectionstatechange = null;
+          pc.close();
+          pc = null;
+        }
+      }
+
+      function send(payload) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
+      }
+
+      // Automatic OBS Studio Tally integration: when OBS switches to/from a scene
+      // containing this Browser Source, notify Studio so the phone's ON AIR tally lights up.
+      function bindObsStudioTally() {
+        window.addEventListener('obsSourceActiveChanged', function (event) {
+          send({ type: 'OBS_TALLY', active: Boolean(event && event.detail && event.detail.active) });
+        });
+        window.addEventListener('obsSourceVisibleChanged', function (event) {
+          send({ type: 'OBS_TALLY', active: Boolean(event && event.detail && event.detail.visible) });
+        });
+      }
+
+      async function handleOffer(sdp) {
+        closePeer();
+        pc = new RTCPeerConnection({ iceServers: [] });
+
+        pc.ontrack = function (event) {
+          const stream = event.streams[0] || new MediaStream([event.track]);
+          showVideo(stream);
+        };
+
+        pc.onicecandidate = function (event) {
+          if (!event.candidate) return;
+          send({
+            type: 'ICE_CANDIDATE',
+            candidate: event.candidate.candidate,
+            sdpMid: event.candidate.sdpMid,
+            sdpMLineIndex: event.candidate.sdpMLineIndex
+          });
+        };
+
+        pc.onconnectionstatechange = function () {
+          if (!pc) return;
+          if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            showStandby('Waiting for camera stream…');
+          }
+        };
+
+        await pc.setRemoteDescription({ type: 'offer', sdp: sdp });
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        send({ type: 'SDP_ANSWER', sdp: answer.sdp });
+      }
+
+      function connect() {
+        clearTimeout(reconnectTimer);
+        const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(protocol + '//' + location.host + '/ws');
+
+        ws.onopen = function () {
+          statusText.textContent = 'Connected to Studio — waiting for phone…';
+          if (typeof window.obsstudio !== 'undefined') {
+            send({ type: 'OBS_TALLY', active: true });
+          }
+        };
+
+        ws.onmessage = async function (event) {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'SDP_OFFER' && msg.sdp) {
+              await handleOffer(msg.sdp);
+            } else if (msg.type === 'ICE_CANDIDATE' && pc && msg.candidate) {
+              await pc.addIceCandidate({
+                candidate: msg.candidate,
+                sdpMid: msg.sdpMid,
+                sdpMLineIndex: msg.sdpMLineIndex
+              });
+            } else if (msg.type === 'STYLE_UPDATE') {
+              if (typeof msg.filter === 'string') video.style.filter = msg.filter;
+              if (typeof msg.transform === 'string') video.style.transform = msg.transform;
+            } else if (msg.type === 'STREAM_STOPPED') {
+              closePeer();
+              showStandby('Waiting for camera stream…');
+            }
+          } catch (err) {
+            console.warn('[OBS Source] Message error:', err);
+          }
+        };
+
+        ws.onclose = function () {
+          closePeer();
+          showStandby('Reconnecting to MAHANAIM CAM Studio…');
+          reconnectTimer = setTimeout(connect, 2000);
+        };
+      }
+
+      bindObsStudioTally();
+      connect();
+    })();
   </script>
 </body>
 </html>`;
 
 /**
- * Local HTTP server that serves the OBS Browser Source page.
- *
- * OBS Studio adds this as a Browser Source at http://localhost:8766
- *
- * Milestone 1: serves a static placeholder page.
- * TODO(milestone-3): Serve a page that connects WebRTC and renders the video.
+ * Local HTTP + WebSocket server that powers OBS Studio integration:
+ *  - GET /             -> Live WebRTC OBS Browser Source (with Auto-Tally + ?fit=cover&bg=transparent)
+ *  - GET /video        -> DroidCam-compatible HTTP MJPEG stream (for OBS Media Source / VLC Source)
+ *  - GET /mjpeg        -> Alias for /video
+ *  - GET /snapshot.jpg -> Latest JPEG still frame
+ *  - WS  /ws           -> Local WebRTC signaling between Desktop Studio and OBS Browser Source viewers
  */
 export class ObsSourceServer {
     private _server: http.Server | null = null;
+    private _wss: WebSocketServer | null = null;
     private readonly _port: number;
+    private _viewerCounter = 0;
+    private readonly _viewers = new Map<string, WebSocket>();
+    private readonly _mjpegClients = new Set<http.ServerResponse>();
+    private _latestJpeg: Buffer | null = null;
+    private _onSignal: ((message: ObsSignalMessage) => void) | null = null;
 
     constructor(port: number) {
         this._port = port;
     }
 
+    setSignalHandler(handler: (message: ObsSignalMessage) => void): void {
+        this._onSignal = handler;
+    }
+
+    sendToViewer(viewerId: string, payload: Record<string, unknown>): boolean {
+        const socket = this._viewers.get(viewerId);
+        if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+        socket.send(JSON.stringify(payload));
+        return true;
+    }
+
+    broadcast(payload: Record<string, unknown>): void {
+        const serialized = JSON.stringify(payload);
+        for (const socket of this._viewers.values()) {
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(serialized);
+            }
+        }
+    }
+
+    /** Push a new JPEG frame to all connected HTTP MJPEG (/video) clients. */
+    pushJpegFrame(frame: Buffer): void {
+        this._latestJpeg = frame;
+        if (this._mjpegClients.size === 0) return;
+
+        const header = Buffer.from(
+            `--mahanaimframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+        );
+        const footer = Buffer.from('\r\n');
+
+        for (const res of [...this._mjpegClients]) {
+            if (res.destroyed || res.writableEnded) {
+                this._mjpegClients.delete(res);
+                this.notifyMjpegCount();
+                continue;
+            }
+            // Drop frame for slow consumers instead of building up latency.
+            if (res.writableLength > 512 * 1024) continue;
+            try {
+                res.write(header);
+                res.write(frame);
+                res.write(footer);
+            } catch {
+                this._mjpegClients.delete(res);
+                this.notifyMjpegCount();
+            }
+        }
+    }
+
+    getViewerIds(): string[] {
+        return [...this._viewers.keys()];
+    }
+
+    getMjpegClientCount(): number {
+        return this._mjpegClients.size;
+    }
+
+    private notifyMjpegCount(): void {
+        this._onSignal?.({
+            viewerId: 'mjpeg',
+            type: 'MJPEG_CLIENTS_CHANGED',
+            mjpegClientCount: this._mjpegClients.size,
+        });
+    }
+
     start(): Promise<void> {
         return new Promise((resolve, reject) => {
-            this._server = http.createServer((_req, res) => {
+            this._server = http.createServer((req, res) => {
+                const pathname = (req.url ?? '/').split('?')[0];
+
+                if (pathname === '/video' || pathname === '/mjpeg') {
+                    res.writeHead(200, {
+                        'Content-Type': 'multipart/x-mixed-replace; boundary=mahanaimframe',
+                        'Cache-Control': 'no-store, no-cache, must-revalidate',
+                        Pragma: 'no-cache',
+                        Connection: 'close',
+                        'Access-Control-Allow-Origin': '*',
+                    });
+                    this._mjpegClients.add(res);
+                    this.notifyMjpegCount();
+
+                    if (this._latestJpeg) {
+                        const header = Buffer.from(
+                            `--mahanaimframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${this._latestJpeg.length}\r\n\r\n`
+                        );
+                        res.write(header);
+                        res.write(this._latestJpeg);
+                        res.write('\r\n');
+                    }
+
+                    req.on('close', () => {
+                        this._mjpegClients.delete(res);
+                        this.notifyMjpegCount();
+                    });
+                    return;
+                }
+
+                if (pathname === '/snapshot.jpg') {
+                    if (!this._latestJpeg) {
+                        res.writeHead(503, { 'Content-Type': 'text/plain' });
+                        res.end('No frame available yet');
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': 'image/jpeg',
+                        'Content-Length': this._latestJpeg.length,
+                        'Cache-Control': 'no-cache',
+                        'Access-Control-Allow-Origin': '*',
+                    });
+                    res.end(this._latestJpeg);
+                    return;
+                }
+
                 res.writeHead(200, {
                     'Content-Type': 'text/html; charset=utf-8',
                     'Cache-Control': 'no-cache',
@@ -82,13 +363,59 @@ export class ObsSourceServer {
                 res.end(OBS_SOURCE_HTML);
             });
 
+            this._wss = new WebSocketServer({
+                server: this._server,
+                path: '/ws',
+            });
+
+            this._wss.on('connection', (ws: WebSocket) => {
+                this._viewerCounter += 1;
+                const viewerId = `obs-${this._viewerCounter}`;
+                this._viewers.set(viewerId, ws);
+
+                console.log(`[ObsSourceServer] Viewer connected: ${viewerId} (total=${this._viewers.size})`);
+                this._onSignal?.({ viewerId, type: 'VIEWER_JOINED' });
+
+                ws.on('message', (data: Buffer) => {
+                    try {
+                        const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+                        const type = parsed.type;
+                        if (type === 'SDP_ANSWER' && typeof parsed.sdp === 'string') {
+                            this._onSignal?.({ viewerId, type: 'SDP_ANSWER', sdp: parsed.sdp });
+                        } else if (type === 'ICE_CANDIDATE' && typeof parsed.candidate === 'string') {
+                            this._onSignal?.({
+                                viewerId,
+                                type: 'ICE_CANDIDATE',
+                                candidate: parsed.candidate,
+                                sdpMid: typeof parsed.sdpMid === 'string' ? parsed.sdpMid : null,
+                                sdpMLineIndex: typeof parsed.sdpMLineIndex === 'number' ? parsed.sdpMLineIndex : null,
+                            });
+                        } else if (type === 'OBS_TALLY') {
+                            this._onSignal?.({
+                                viewerId,
+                                type: 'OBS_TALLY',
+                                active: Boolean(parsed.active),
+                            });
+                        }
+                    } catch {
+                        // Ignore malformed viewer frames.
+                    }
+                });
+
+                ws.on('close', () => {
+                    this._viewers.delete(viewerId);
+                    console.log(`[ObsSourceServer] Viewer disconnected: ${viewerId} (total=${this._viewers.size})`);
+                    this._onSignal?.({ viewerId, type: 'VIEWER_LEFT' });
+                });
+            });
+
             this._server.on('error', (err: Error) => {
                 console.error('[ObsSourceServer] Error:', err.message);
                 reject(err);
             });
 
-            this._server.listen(this._port, '127.0.0.1', () => {
-                console.log(`[ObsSourceServer] Serving OBS source at http://localhost:${this._port}`);
+            this._server.listen(this._port, '0.0.0.0', () => {
+                console.log(`[ObsSourceServer] Serving OBS source at http://localhost:${this._port} (MJPEG: /video)`);
                 resolve();
             });
         });
@@ -96,6 +423,22 @@ export class ObsSourceServer {
 
     stop(): Promise<void> {
         return new Promise(resolve => {
+            for (const res of this._mjpegClients) {
+                try {
+                    res.end();
+                } catch {
+                    // Ignore close errors.
+                }
+            }
+            this._mjpegClients.clear();
+
+            for (const socket of this._viewers.values()) {
+                socket.close(1000, 'Server shutting down');
+            }
+            this._viewers.clear();
+            this._wss?.close();
+            this._wss = null;
+
             if (!this._server) {
                 resolve();
                 return;

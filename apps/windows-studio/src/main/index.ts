@@ -8,6 +8,7 @@ import {
 } from './signaling/server';
 
 import { ObsSourceServer } from './obs-source/server';
+import { VirtualCameraManager } from './obs-source/virtual-camera';
 
 import type { SignalingMessage } from '@mahanaim-cam/protocol';
 
@@ -19,17 +20,31 @@ const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
 // Application references
 let mainWindow: BrowserWindow | null = null;
+let projectorWindow: BrowserWindow | null = null;
 
 const signalingServer = new SignalingServer(SIGNALING_PORT);
 const obsServer = new ObsSourceServer(OBS_SOURCE_PORT);
+const virtualCamera = new VirtualCameraManager();
 
 // --------------------------------------------------
-// ANDROID MESSAGE FORWARDING
+// ANDROID, OBS & VIRTUAL CAMERA FORWARDING
 // --------------------------------------------------
 
 signalingServer.setMessageHandler((message) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('signaling:message', message);
+    }
+});
+
+obsServer.setSignalHandler((message) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('obs:signal', message);
+    }
+});
+
+virtualCamera.setStatusHandler((status) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vcam:status-changed', status);
     }
 });
 
@@ -70,6 +85,81 @@ ipcMain.handle(
     },
 );
 
+// Relay WebRTC signaling / style messages to OBS browser source viewers
+ipcMain.handle('obs:get-viewers', () => {
+    return obsServer.getViewerIds();
+});
+
+ipcMain.handle(
+    'obs:send',
+    (_event, viewerId: string, payload: Record<string, unknown>) => {
+        if (typeof viewerId !== 'string' || !payload || typeof payload !== 'object') {
+            return false;
+        }
+        return obsServer.sendToViewer(viewerId, payload);
+    },
+);
+
+ipcMain.handle(
+    'obs:broadcast',
+    (_event, payload: Record<string, unknown>) => {
+        if (!payload || typeof payload !== 'object') return false;
+        obsServer.broadcast(payload);
+        return true;
+    },
+);
+
+ipcMain.handle('obs:get-mjpeg-count', () => {
+    return obsServer.getMjpegClientCount();
+});
+
+// Fire-and-forget JPEG frame relay for HTTP MJPEG (/video) & V4L2 Virtual Camera
+ipcMain.on('obs:push-frame', (_event, frame: Uint8Array) => {
+    if (!frame || frame.byteLength === 0) return;
+    const buffer = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+    obsServer.pushJpegFrame(buffer);
+    virtualCamera.pushJpegFrame(buffer);
+});
+
+// Virtual Camera (Linux v4l2loopback + ffmpeg) controls
+ipcMain.handle('vcam:status', () => {
+    return virtualCamera.getStatus();
+});
+
+ipcMain.handle('vcam:start', (_event, devicePath?: string) => {
+    return virtualCamera.start(typeof devicePath === 'string' ? devicePath : undefined);
+});
+
+ipcMain.handle('vcam:stop', () => {
+    return virtualCamera.stop();
+});
+
+// Open a clean-feed / church projector window showing the OBS source output
+ipcMain.handle('projector:open', () => {
+    if (projectorWindow && !projectorWindow.isDestroyed()) {
+        projectorWindow.focus();
+        return true;
+    }
+
+    projectorWindow = new BrowserWindow({
+        width: 1280,
+        height: 720,
+        backgroundColor: '#000000',
+        autoHideMenuBar: true,
+        title: 'MAHANAIM CAM — Clean Feed / Projector',
+        webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+        },
+    });
+
+    projectorWindow.loadURL(`http://localhost:${OBS_SOURCE_PORT}`);
+    projectorWindow.on('closed', () => {
+        projectorWindow = null;
+    });
+    return true;
+});
+
 // --------------------------------------------------
 // CREATE MAIN WINDOW
 // --------------------------------------------------
@@ -81,6 +171,7 @@ function createWindow(): void {
         minWidth: 900,
         minHeight: 600,
         backgroundColor: '#0d0f14',
+        icon: path.join(__dirname, '../../resources/icon.png'),
 
         titleBarStyle: 'hidden',
 
@@ -190,6 +281,7 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', async () => {
     console.log('[Main] All windows closed — shutting down servers');
 
+    virtualCamera.stop();
     await signalingServer.stop();
     await obsServer.stop();
 
@@ -205,10 +297,11 @@ app.on('window-all-closed', async () => {
 app.on('web-contents-created', (_event, contents) => {
     contents.on('will-navigate', (event, url) => {
         if (
-            !isDev ||
-            !url.startsWith('http://localhost:5173')
+            url.startsWith(`http://localhost:${OBS_SOURCE_PORT}`) ||
+            (isDev && url.startsWith('http://localhost:5173'))
         ) {
-            event.preventDefault();
+            return;
         }
+        event.preventDefault();
     });
 });

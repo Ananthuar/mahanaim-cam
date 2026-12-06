@@ -1,12 +1,34 @@
-
 package com.mahanaim.cam.network
 
 import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-
+import androidx.lifecycle.LifecycleOwner
+import com.mahanaim.cam.camera.CameraPreferencesStore
+import com.mahanaim.cam.camera.CameraUiState
+import com.mahanaim.cam.camera.CameraXWebRtcCapturer
+import com.mahanaim.cam.camera.DeviceStatus
+import com.mahanaim.cam.camera.DeviceStatusReader
+import com.mahanaim.cam.camera.OrientationLock
+import com.mahanaim.cam.camera.StreamQuality
+import com.mahanaim.cam.camera.StreamStats
+import com.mahanaim.cam.camera.TallyState
+import com.mahanaim.cam.camera.WhiteBalance
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
-import org.webrtc.Camera2Enumerator
-import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -14,52 +36,76 @@ import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
+import org.webrtc.RendererCommon
+import org.webrtc.RtpParameters
+import org.webrtc.RtpSender
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
-import org.webrtc.SurfaceTextureHelper
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 
 private const val TAG = "MahanaimCAM/WebRTC"
 
-private const val CAMERA_WIDTH = 1280
-private const val CAMERA_HEIGHT = 720
-private const val CAMERA_FPS = 30
-
-private const val MAX_VIDEO_BITRATE_BPS = 3_000_000
+/** Upper bound advertised in SDP; the per-preset cap is applied on the sender. */
+private const val SDP_MAX_BITRATE_KBPS = 25_000
 
 class WebRTCManager(
     context: Context,
+    private val lifecycleOwner: LifecycleOwner,
     private val signalingClient: SignalingClient,
-    private val onStatusChanged: (String) -> Unit = {}
+    private val onStatusChanged: (String) -> Unit = {},
+    private val onConnectionLost: () -> Unit = {}
 ) {
 
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private val preferencesStore = CameraPreferencesStore(appContext)
+    private val deviceStatusReader = DeviceStatusReader(appContext)
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
+    private var videoSender: RtpSender? = null
+    private var controlChannel: DataChannel? = null
 
-    private var surfaceTextureHelper: SurfaceTextureHelper? = null
-    private var cameraCapturer: CameraVideoCapturer? = null
+    private var capturer: CameraXWebRtcCapturer? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
 
-    // Android local preview renderer.
     private var localPreviewRenderer: SurfaceViewRenderer? = null
 
-    @Volatile
-    var isFrontCamera: Boolean = false
-        private set
-
     private var remoteDescriptionSet = false
+    private val pendingIceCandidates = mutableListOf<IceCandidate>()
 
-    private val pendingIceCandidates =
-        mutableListOf<IceCandidate>()
+    @Volatile private var disposed = false
 
-    @Volatile
-    private var disposed = false
+    private var lastBytesSent = 0.0
+    private var lastStatsTimestampUs = 0.0
+    private var stateSendScheduled = false
+
+    // Applied output format, to avoid redundant updates.
+    private var appliedQuality: StreamQuality? = null
+    private var appliedFps = 0
+
+    private val _cameraState = MutableStateFlow(CameraUiState())
+    val cameraState: StateFlow<CameraUiState> = _cameraState.asStateFlow()
+
+    private val _streamStats = MutableStateFlow(StreamStats())
+    val streamStats: StateFlow<StreamStats> = _streamStats.asStateFlow()
+
+    private val _deviceStatus = MutableStateFlow(DeviceStatus())
+    val deviceStatus: StateFlow<DeviceStatus> = _deviceStatus.asStateFlow()
+
+    private val _tally = MutableStateFlow(TallyState())
+    val tally: StateFlow<TallyState> = _tally.asStateFlow()
+
+    val isFrontCamera: Boolean get() = _cameraState.value.frontCamera
 
     // --------------------------------------------------
     // INITIALIZE WEBRTC
@@ -68,92 +114,58 @@ class WebRTCManager(
     @Synchronized
     fun initialize(): Boolean {
         if (factory != null) return true
-
-        if (disposed) {
-            Log.w(TAG, "Cannot initialize a disposed WebRTC manager")
-            return false
-        }
+        if (disposed) return false
 
         return try {
-            Log.d(TAG, "Initializing WebRTC")
-
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions
                     .builder(appContext)
                     .createInitializationOptions()
             )
 
-            eglBase = EglBase.create()
+            val egl = EglBase.create()
+            eglBase = egl
 
-            val encoderFactory = DefaultVideoEncoderFactory(
-                eglBase!!.eglBaseContext,
-                true,
-                true
-            )
-
-            val decoderFactory = DefaultVideoDecoderFactory(
-                eglBase!!.eglBaseContext
-            )
+            // Hardware encoders first; H.264 High Profile gives noticeably
+            // better detail at the same bitrate on most phones.
+            val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+            val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
 
             factory = PeerConnectionFactory.builder()
                 .setVideoEncoderFactory(encoderFactory)
                 .setVideoDecoderFactory(decoderFactory)
                 .createPeerConnectionFactory()
 
-            Log.d(TAG, "WebRTC initialized successfully")
-
+            Log.d(TAG, "WebRTC initialized")
             true
         } catch (exception: Exception) {
             Log.e(TAG, "WebRTC initialization failed", exception)
-
             onStatusChanged("WebRTC initialization failed")
-
             release()
-
             false
         }
     }
 
     // --------------------------------------------------
-    // ATTACH ANDROID LOCAL PREVIEW
+    // LOCAL PREVIEW
     // --------------------------------------------------
 
-    /**
-     * Attaches an Android SurfaceViewRenderer to the same video track
-     * that is transmitted to the desktop.
-     *
-     * Call this from the Android UI thread.
-     */
-    fun attachLocalPreviewRenderer(
-        renderer: SurfaceViewRenderer
-    ): Boolean {
-        if (disposed) return false
-
-        if (!initialize()) {
-            Log.e(TAG, "Cannot attach preview: WebRTC initialization failed")
-            return false
-        }
+    fun attachLocalPreviewRenderer(renderer: SurfaceViewRenderer): Boolean {
+        if (disposed || !initialize()) return false
 
         return try {
             val eglContext = eglBase?.eglBaseContext ?: return false
-
-            if (localPreviewRenderer === renderer) {
-                return true
-            }
+            if (localPreviewRenderer === renderer) return true
 
             detachLocalPreviewRenderer()
 
             renderer.init(eglContext, null)
+            renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             renderer.setEnableHardwareScaler(true)
-            renderer.setMirror(false)
+            renderer.setMirror(isFrontCamera)
 
             localPreviewRenderer = renderer
-
-            // The camera might already be running.
             videoTrack?.addSink(renderer)
-
-            Log.d(TAG, "Android local preview renderer attached")
-
             true
         } catch (exception: Exception) {
             Log.e(TAG, "Unable to attach local preview renderer", exception)
@@ -161,18 +173,11 @@ class WebRTCManager(
         }
     }
 
-    /**
-     * Detaches and releases the Android preview renderer.
-     * The desktop video transmission is not stopped by this operation.
-     */
     fun detachLocalPreviewRenderer() {
         val renderer = localPreviewRenderer ?: return
-
         try {
             videoTrack?.removeSink(renderer)
             renderer.release()
-
-            Log.d(TAG, "Android local preview renderer detached")
         } catch (exception: Exception) {
             Log.w(TAG, "Error detaching local preview renderer", exception)
         } finally {
@@ -181,107 +186,74 @@ class WebRTCManager(
     }
 
     // --------------------------------------------------
-    // SWITCH ACTIVE WEBRTC CAMERA
+    // CAMERA CONTROLS
     // --------------------------------------------------
 
-    /**
-     * Switches the active WebRTC capturer between front and rear cameras.
-     * The existing VideoTrack and PeerConnection remain in place.
-     *
-     * Returns false when the camera capturer is not ready.
-     */
     fun switchCamera(): Boolean {
-        if (disposed) {
-            Log.w(TAG, "Cannot switch camera: WebRTC manager is disposed")
-            return false
-        }
+        val active = capturer ?: return false
+        if (!_cameraState.value.hasFrontCamera) return false
+        active.switchCamera()
+        return true
+    }
 
-        val capturer = cameraCapturer
-        if (capturer == null) {
-            Log.w(TAG, "Cannot switch camera: capturer is not ready")
-            onStatusChanged("Camera is not ready yet")
-            return false
-        }
+    fun setQuality(quality: StreamQuality) { capturer?.setQuality(quality) }
+    fun setFps(fps: Int) { capturer?.setFps(fps) }
+    fun setZoomRatio(ratio: Float) { capturer?.setZoom(ratio) }
+    fun setTorch(enabled: Boolean) { capturer?.setTorch(enabled) }
+    fun setExposure(index: Int) { capturer?.setExposure(index) }
+    fun setWhiteBalance(mode: WhiteBalance) { capturer?.setWhiteBalance(mode) }
+    fun setStabilization(enabled: Boolean) { capturer?.setStabilization(enabled) }
+    fun setLowLight(enabled: Boolean) { capturer?.setLowLight(enabled) }
+    fun setAeLock(enabled: Boolean) { capturer?.setAeLock(enabled) }
+    fun setAwbLock(enabled: Boolean) { capturer?.setAwbLock(enabled) }
+    fun setOrientationLock(lock: OrientationLock) { capturer?.setOrientationLock(lock) }
+    fun focusAt(x: Float, y: Float) { capturer?.focusAt(x, y) }
+    fun resetFocus() { capturer?.resetFocus() }
 
-        return try {
-            capturer.switchCamera(
-                object : CameraVideoCapturer.CameraSwitchHandler {
-                    override fun onCameraSwitchDone(frontCamera: Boolean) {
-                        isFrontCamera = frontCamera
-                        localPreviewRenderer?.setMirror(frontCamera)
+    private fun onCameraStateChanged(state: CameraUiState) {
+        mainHandler.post {
+            if (disposed) return@post
+            val previous = _cameraState.value
+            _cameraState.value = state
+            localPreviewRenderer?.setMirror(state.frontCamera)
 
-                        val cameraLabel = if (frontCamera) "Front" else "Rear"
-                        Log.d(TAG, "Switched to $cameraLabel camera")
-                        onStatusChanged("$cameraLabel camera active")
-                    }
-
-                    override fun onCameraSwitchError(errorDescription: String?) {
-                        Log.e(TAG, "Camera switch failed: $errorDescription")
-                        onStatusChanged(
-                            errorDescription?.let { "Camera switch failed: $it" }
-                                ?: "Camera switch failed"
-                        )
-                    }
-                }
-            )
-            true
-        } catch (exception: Exception) {
-            Log.e(TAG, "Unable to request camera switch", exception)
-            onStatusChanged("Unable to switch camera")
-            false
+            if (state.quality != appliedQuality || state.fps != appliedFps) {
+                applyOutputFormat(state.quality, state.fps)
+            }
+            if (previous.ready != state.ready || previous != state) {
+                preferencesStore.save(state)
+                scheduleStateSend()
+            }
         }
     }
 
-    /**
-     * Changes the active camera capture format without recreating the
-     * PeerConnection or renegotiating the WebRTC session.
-     */
-    fun setCaptureFormat(width: Int, height: Int, fps: Int): Boolean {
-        if (disposed) return false
-        val capturer = cameraCapturer ?: run {
-            onStatusChanged("Camera is not ready yet")
-            return false
-        }
-
-        if (width <= 0 || height <= 0 || fps <= 0) return false
-
-        return try {
-            capturer.changeCaptureFormat(width, height, fps)
-            onStatusChanged("Capture quality changed to ${width}x${height} at ${fps} FPS")
-            Log.d(TAG, "Capture format requested: ${width}x${height} @ ${fps} FPS")
-            true
-        } catch (exception: Exception) {
-            Log.e(TAG, "Unable to change capture format", exception)
-            onStatusChanged("Unable to change camera quality")
-            false
-        }
+    /** Pins the encoder input to the selected resolution and frame rate. */
+    private fun applyOutputFormat(quality: StreamQuality, fps: Int) {
+        val source = videoSource ?: return
+        source.adaptOutputFormat(quality.width, quality.height, quality.height, quality.width, fps)
+        appliedQuality = quality
+        appliedFps = fps
+        applySenderParameters()
+        Log.d(TAG, "Output format ${quality.width}x${quality.height}@$fps")
     }
 
     // --------------------------------------------------
-    // HANDLE DESKTOP SIGNALING MESSAGES
+    // SIGNALING
     // --------------------------------------------------
 
     fun handleSignalingMessage(message: JSONObject) {
         if (disposed) return
 
         when (message.optString("type")) {
-
             "SDP_OFFER" -> {
                 val sdp = message.optString("sdp")
-
                 if (sdp.isBlank()) {
-                    Log.e(TAG, "Received empty SDP offer")
                     onStatusChanged("Invalid desktop offer")
                     return
                 }
-
                 handleOffer(sdp)
             }
-
-            "ICE_CANDIDATE" -> {
-                handleRemoteIceCandidate(message)
-            }
-
+            "ICE_CANDIDATE" -> handleRemoteIceCandidate(message)
             "SESSION_END" -> {
                 Log.d(TAG, "Desktop ended the session")
                 stop()
@@ -289,14 +261,8 @@ class WebRTCManager(
         }
     }
 
-    // --------------------------------------------------
-    // CREATE CAMERA AND PEER CONNECTION
-    // --------------------------------------------------
-
     private fun handleOffer(sdp: String) {
-        if (disposed) return
-
-        if (!initialize()) return
+        if (disposed || !initialize()) return
 
         if (peerConnection != null) {
             Log.w(TAG, "Ignoring duplicate SDP offer")
@@ -304,7 +270,6 @@ class WebRTCManager(
         }
 
         onStatusChanged("Preparing camera...")
-
         if (!startCamera()) {
             onStatusChanged("Unable to start camera")
             return
@@ -312,248 +277,158 @@ class WebRTCManager(
 
         val peerFactory = factory ?: return
 
-        val configuration = PeerConnection.RTCConfiguration(
-            emptyList()
-        ).apply {
+        val configuration = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             iceTransportsType = PeerConnection.IceTransportsType.ALL
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            // Keep the configured resolution; never let CPU heuristics shrink it.
+            enableCpuOveruseDetection = false
         }
 
-        val observer = createPeerConnectionObserver()
-
-        peerConnection = peerFactory.createPeerConnection(
-            configuration,
-            observer
-        )
-
-        val connection = peerConnection
-
+        val connection = peerFactory.createPeerConnection(configuration, createPeerConnectionObserver())
         if (connection == null) {
-            Log.e(TAG, "Unable to create PeerConnection")
             onStatusChanged("Unable to create video connection")
             return
         }
+        peerConnection = connection
 
-        val track = videoTrack
-
-        if (track == null) {
+        val track = videoTrack ?: run {
             onStatusChanged("Camera video track unavailable")
             return
         }
 
-        val sender = connection.addTrack(
-            track,
-            listOf("mahanaim-stream")
-        )
-
-        if (sender == null) {
-            Log.e(TAG, "Unable to add video track")
+        videoSender = connection.addTrack(track, listOf("mahanaim-stream"))
+        if (videoSender == null) {
             onStatusChanged("Unable to add camera video track")
             return
         }
+        applySenderParameters()
 
-        // Configure video bitrate and frame rate.
-        try {
-            val parameters = sender.parameters
-
-            parameters.encodings.forEach {
-                it.maxBitrateBps = MAX_VIDEO_BITRATE_BPS
-                it.maxFramerate = CAMERA_FPS
-            }
-
-            sender.parameters = parameters
-
-            Log.d(
-                TAG,
-                "Video encoding configuration: " +
-                    "max bitrate=${MAX_VIDEO_BITRATE_BPS / 1_000_000} Mbps, " +
-                    "max FPS=$CAMERA_FPS"
-            )
-        } catch (exception: Exception) {
-            Log.w(TAG, "Unable to configure video bitrate", exception)
-        }
+        val state = _cameraState.value
+        val quality = appliedQuality ?: state.quality
+        val fps = if (appliedFps > 0) appliedFps else state.fps
+        val tunedOffer = SdpUtils.withBitrateHints(
+            sdp,
+            startKbps = quality.startBitrateKbps(fps),
+            minKbps = quality.minBitrateKbps(fps),
+            maxKbps = SDP_MAX_BITRATE_KBPS
+        )
 
         onStatusChanged("Processing desktop offer...")
 
-        val remoteOffer = SessionDescription(
-            SessionDescription.Type.OFFER,
-            sdp
-        )
+        connection.setRemoteDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                if (disposed) return
+                remoteDescriptionSet = true
+                applyPendingIceCandidates()
+                createAnswer(connection)
+            }
 
-        connection.setRemoteDescription(
-            object : SdpObserver {
-
-                override fun onCreateSuccess(description: SessionDescription?) {}
-
-                override fun onSetSuccess() {
-                    Log.d(TAG, "Remote SDP offer applied")
-
-                    if (disposed) return
-
-                    remoteDescriptionSet = true
-
-                    applyPendingIceCandidates()
-
-                    createAnswer(connection)
-                }
-
-                override fun onCreateFailure(error: String?) {
-                    Log.e(TAG, "Remote SDP operation failed: $error")
-                    onStatusChanged("Failed to process desktop offer")
-                }
-
-                override fun onSetFailure(error: String?) {
-                    Log.e(TAG, "Failed to set remote SDP: $error")
-                    onStatusChanged("Failed to apply desktop offer")
-                }
-            },
-            remoteOffer
-        )
+            override fun onSetFailure(error: String?) {
+                Log.e(TAG, "Failed to set remote SDP: $error")
+                onStatusChanged("Failed to apply desktop offer")
+            }
+        }, SessionDescription(SessionDescription.Type.OFFER, tunedOffer))
     }
-
-    // --------------------------------------------------
-    // CREATE SDP ANSWER
-    // --------------------------------------------------
 
     private fun createAnswer(connection: PeerConnection) {
         if (disposed) return
 
-        val constraints = MediaConstraints()
+        connection.createAnswer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(description: SessionDescription?) {
+                if (disposed || description == null) return
 
-        connection.createAnswer(
-            object : SdpObserver {
+                connection.setLocalDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        if (disposed) return
+                        applySenderParameters()
 
-                override fun onCreateSuccess(description: SessionDescription?) {
-                    if (disposed || description == null) return
+                        val payload = JSONObject().apply {
+                            put("sdp", connection.localDescription?.description ?: "")
+                        }
+                        val sent = signalingClient.sendSignalingMessage("SDP_ANSWER", payload)
+                        onStatusChanged(if (sent) "Video stream starting..." else "Unable to send SDP answer")
+                    }
 
-                    Log.d(TAG, "SDP answer created")
+                    override fun onSetFailure(error: String?) {
+                        Log.e(TAG, "Unable to set local SDP: $error")
+                        onStatusChanged("Failed to configure video connection")
+                    }
+                }, description)
+            }
 
-                    connection.setLocalDescription(
-                        object : SdpObserver {
-
-                            override fun onCreateSuccess(description: SessionDescription?) {}
-
-                            override fun onSetSuccess() {
-                                if (disposed) return
-
-                                Log.d(TAG, "Local SDP description applied")
-
-                                val payload = JSONObject().apply {
-                                    put("sdp", descriptionOrEmpty(connection))
-                                }
-
-                                val sent = signalingClient.sendSignalingMessage(
-                                    "SDP_ANSWER",
-                                    payload
-                                )
-
-                                if (sent) {
-                                    onStatusChanged("Video stream starting...")
-                                } else {
-                                    onStatusChanged("Unable to send SDP answer")
-                                }
-                            }
-
-                            override fun onCreateFailure(error: String?) {
-                                Log.e(TAG, "Local SDP creation failed: $error")
-                            }
-
-                            override fun onSetFailure(error: String?) {
-                                Log.e(TAG, "Unable to set local SDP: $error")
-                                onStatusChanged("Failed to configure video connection")
-                            }
-                        },
-                        description
-                    )
-                }
-
-                override fun onSetSuccess() {}
-
-                override fun onCreateFailure(error: String?) {
-                    Log.e(TAG, "Unable to create SDP answer: $error")
-                    onStatusChanged("Failed to create video response")
-                }
-
-                override fun onSetFailure(error: String?) {}
-            },
-            constraints
-        )
+            override fun onCreateFailure(error: String?) {
+                Log.e(TAG, "Unable to create SDP answer: $error")
+                onStatusChanged("Failed to create video response")
+            }
+        }, MediaConstraints())
     }
 
-    private fun descriptionOrEmpty(connection: PeerConnection): String {
-        return connection.localDescription?.description ?: ""
+    /**
+     * Encoder settings that matter most for picture quality:
+     *  - maintain-resolution: under pressure, drop frames rather than turning
+     *    1080p into a blurry 480p.
+     *  - min/max bitrate per preset, high priority on the network.
+     */
+    private fun applySenderParameters() {
+        val sender = videoSender ?: return
+        val state = _cameraState.value
+        val quality = appliedQuality ?: state.quality
+        val fps = if (appliedFps > 0) appliedFps else state.fps
+
+        try {
+            val parameters = sender.parameters
+            parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            parameters.encodings.forEach { encoding ->
+                encoding.maxBitrateBps = quality.maxBitrateKbps(fps) * 1000
+                encoding.minBitrateBps = quality.minBitrateKbps(fps) * 1000
+                encoding.maxFramerate = fps
+                encoding.scaleResolutionDownBy = 1.0
+                encoding.bitratePriority = 4.0
+                encoding.networkPriority = 3 // high
+            }
+            sender.parameters = parameters
+        } catch (exception: Exception) {
+            Log.w(TAG, "Unable to configure video encoder", exception)
+        }
     }
 
     // --------------------------------------------------
-    // START CAMERA CAPTURE
+    // CAMERA
     // --------------------------------------------------
 
     private fun startCamera(): Boolean {
+        if (capturer != null) return true
         return try {
             val peerFactory = factory ?: return false
             val eglContext = eglBase?.eglBaseContext ?: return false
 
-            val enumerator = Camera2Enumerator(appContext)
+            val source = peerFactory.createVideoSource(false)
+            videoSource = source
+            videoTrack = peerFactory.createVideoTrack("mahanaim-camera-track", source)
 
-            val cameraName = enumerator.deviceNames.firstOrNull {
-                enumerator.isBackFacing(it)
-            } ?: enumerator.deviceNames.firstOrNull {
-                enumerator.isFrontFacing(it)
-            } ?: run {
-                Log.e(TAG, "No available camera found")
-                return false
-            }
+            val preferences = preferencesStore.load()
+            appliedQuality = null
+            applyOutputFormat(preferences.quality, preferences.fps)
 
-            val capturer = enumerator.createCapturer(
-                cameraName,
-                null
-            ) ?: run {
-                Log.e(TAG, "Unable to create camera capturer")
-                return false
-            }
-
-            cameraCapturer = capturer
-            isFrontCamera = enumerator.isFrontFacing(cameraName)
-
-            surfaceTextureHelper = SurfaceTextureHelper.create(
-                "MahanaimCameraThread",
-                eglContext
+            val newCapturer = CameraXWebRtcCapturer(
+                context = appContext,
+                lifecycleOwner = lifecycleOwner,
+                eglContext = eglContext,
+                videoSource = source,
+                initialPreferences = preferences,
+                onStateChanged = ::onCameraStateChanged,
+                onStatus = onStatusChanged
             )
+            capturer = newCapturer
+            newCapturer.start()
 
-            videoSource = peerFactory.createVideoSource(false)
-
-            capturer.initialize(
-                surfaceTextureHelper,
-                appContext,
-                videoSource!!.capturerObserver
-            )
-
-            capturer.startCapture(
-                CAMERA_WIDTH,
-                CAMERA_HEIGHT,
-                CAMERA_FPS
-            )
-
-            videoTrack = peerFactory.createVideoTrack(
-                "mahanaim-camera-track",
-                videoSource
-            )
-
-            // Attach the same camera track to the Android preview.
             localPreviewRenderer?.let { renderer ->
                 videoTrack?.addSink(renderer)
-
-                renderer.setMirror(isFrontCamera)
+                renderer.setMirror(preferences.frontCamera)
             }
 
-            Log.d(
-                TAG,
-                "Camera started: $cameraName at " +
-                    "${CAMERA_WIDTH}x${CAMERA_HEIGHT}, ${CAMERA_FPS} FPS"
-            )
-
-            onStatusChanged("Camera active")
-
+            startMonitoring()
             true
         } catch (exception: Exception) {
             Log.e(TAG, "Camera startup failed", exception)
@@ -562,108 +437,266 @@ class WebRTCManager(
     }
 
     // --------------------------------------------------
-    // PEER CONNECTION OBSERVER
+    // REMOTE CONTROL (DATA CHANNEL)
     // --------------------------------------------------
 
-    private fun createPeerConnectionObserver(): PeerConnection.Observer {
+    private fun attachControlChannel(channel: DataChannel) {
+        controlChannel?.let {
+            it.unregisterObserver()
+            it.dispose()
+        }
+        controlChannel = channel
 
-        return object : PeerConnection.Observer {
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
 
-            override fun onSignalingChange(
-                state: PeerConnection.SignalingState
-            ) {
-                Log.d(TAG, "Signaling state: $state")
-            }
-
-            override fun onIceConnectionChange(
-                state: PeerConnection.IceConnectionState
-            ) {
-                Log.d(TAG, "ICE connection state: $state")
-
-                when (state) {
-                    PeerConnection.IceConnectionState.CONNECTED,
-                    PeerConnection.IceConnectionState.COMPLETED -> {
-                        onStatusChanged("Video connected")
-                    }
-
-                    PeerConnection.IceConnectionState.FAILED -> {
-                        onStatusChanged("Video connection failed")
-                    }
-
-                    PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        onStatusChanged("Video connection interrupted")
-                    }
-
-                    else -> Unit
+            override fun onStateChange() {
+                Log.d(TAG, "Control channel: ${channel.state()}")
+                if (channel.state() == DataChannel.State.OPEN) {
+                    mainHandler.post { sendState() }
                 }
             }
 
-            override fun onIceConnectionReceivingChange(
-                receiving: Boolean
-            ) {
-                Log.d(TAG, "ICE receiving: $receiving")
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                if (buffer.binary) return
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                val text = String(bytes, StandardCharsets.UTF_8)
+                mainHandler.post { handleControlMessage(text) }
             }
+        })
+    }
 
-            override fun onIceGatheringChange(
-                state: PeerConnection.IceGatheringState
-            ) {
-                Log.d(TAG, "ICE gathering state: $state")
-            }
+    private fun handleControlMessage(text: String) {
+        if (disposed) return
+        val message = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            Log.w(TAG, "Invalid control message")
+            return
+        }
 
-            override fun onIceCandidate(candidate: IceCandidate) {
-                if (disposed) return
-
-                val payload = JSONObject().apply {
-                    put("candidate", candidate.sdp)
-                    put("sdpMid", candidate.sdpMid ?: "")
-                    put("sdpMLineIndex", candidate.sdpMLineIndex)
-                }
-
-                val sent = signalingClient.sendSignalingMessage(
-                    "ICE_CANDIDATE",
-                    payload
+        when (message.optString("type")) {
+            "tally" -> {
+                _tally.value = TallyState(
+                    onAir = message.optBoolean("onAir", false),
+                    recording = message.optBoolean("recording", false)
                 )
-
-                if (!sent) {
-                    Log.w(TAG, "Unable to send ICE candidate")
-                }
+                return
             }
+            "cmd" -> Unit
+            else -> return
+        }
 
-            override fun onIceCandidatesRemoved(
-                candidates: Array<out IceCandidate>
-            ) {
-                Log.d(TAG, "ICE candidates removed")
+        val value = message.opt("value")
+        when (message.optString("action")) {
+            "requestState" -> sendState()
+            "switchCamera" -> switchCamera()
+            "setZoom" -> (value as? Number)?.let { setZoomRatio(it.toFloat()) }
+            "setTorch" -> (value as? Boolean)?.let { setTorch(it) }
+            "setExposure" -> (value as? Number)?.let { setExposure(it.toInt()) }
+            "setWhiteBalance" -> WhiteBalance.fromId(value as? String)?.let { setWhiteBalance(it) }
+            "setQuality" -> StreamQuality.fromId(value as? String)?.let { setQuality(it) }
+            "setFps" -> (value as? Number)?.let { setFps(it.toInt()) }
+            "setStabilization" -> (value as? Boolean)?.let { setStabilization(it) }
+            "setLowLight" -> (value as? Boolean)?.let { setLowLight(it) }
+            "setAeLock" -> (value as? Boolean)?.let { setAeLock(it) }
+            "setAwbLock" -> (value as? Boolean)?.let { setAwbLock(it) }
+            "setOrientationLock" -> OrientationLock.fromId(value as? String)?.let { setOrientationLock(it) }
+            "focusAt" -> (value as? JSONObject)?.let {
+                focusAt(it.optDouble("x", 0.5).toFloat(), it.optDouble("y", 0.5).toFloat())
             }
+            "resetFocus" -> resetFocus()
+            else -> Log.d(TAG, "Unknown control action")
+        }
+    }
 
-            override fun onAddStream(stream: org.webrtc.MediaStream) {}
+    private fun scheduleStateSend() {
+        if (stateSendScheduled) return
+        stateSendScheduled = true
+        mainHandler.postDelayed({
+            stateSendScheduled = false
+            sendState()
+        }, 120)
+    }
 
-            override fun onRemoveStream(stream: org.webrtc.MediaStream) {}
+    private fun sendState() {
+        val channel = controlChannel ?: return
+        if (disposed || channel.state() != DataChannel.State.OPEN) return
 
-            override fun onDataChannel(channel: org.webrtc.DataChannel) {}
+        val camera = _cameraState.value
+        val device = _deviceStatus.value
+        val stats = _streamStats.value
 
-            override fun onRenegotiationNeeded() {
-                Log.d(TAG, "Renegotiation requested")
-            }
+        val payload = JSONObject().apply {
+            put("type", "state")
+            put("camera", JSONObject().apply {
+                put("ready", camera.ready)
+                put("front", camera.frontCamera)
+                put("canSwitch", camera.hasFrontCamera)
+                put("zoom", camera.zoom.toDouble())
+                put("minZoom", camera.minZoom.toDouble())
+                put("maxZoom", camera.maxZoom.toDouble())
+                put("torch", camera.torch)
+                put("hasFlash", camera.hasFlash)
+                put("exposureIndex", camera.exposureIndex)
+                put("exposureMin", camera.exposureMin)
+                put("exposureMax", camera.exposureMax)
+                put("exposureStep", camera.exposureStep.toDouble())
+                put("whiteBalance", camera.whiteBalance.id)
+                put("supportedWhiteBalance", JSONArray(camera.supportedWhiteBalance.map { it.id }))
+                put("quality", camera.quality.id)
+                put("fps", camera.fps)
+                put("supportedFps", JSONArray(camera.supportedFps))
+                put("captureWidth", camera.captureWidth)
+                put("captureHeight", camera.captureHeight)
+                put("stabilization", camera.stabilization)
+                put("stabilizationSupported", camera.stabilizationSupported)
+                put("lowLight", camera.lowLight)
+                put("orientationLock", camera.orientationLock.id)
+                put("aeLock", camera.aeLock)
+                put("awbLock", camera.awbLock)
+                put("focusLocked", camera.focusLocked)
+            })
+            put("device", JSONObject().apply {
+                put("model", Build.MODEL ?: "Android")
+                put("battery", device.batteryPercent)
+                put("charging", device.charging)
+                put("temperatureC", device.temperatureC.toDouble())
+                put("thermal", device.thermalLabel)
+            })
+            put("stats", JSONObject().apply {
+                put("width", stats.width)
+                put("height", stats.height)
+                put("fps", stats.fps)
+                put("bitrateKbps", stats.bitrateKbps)
+                put("codec", stats.codec)
+                put("encoder", stats.encoder)
+                put("qualityLimitation", stats.qualityLimitation)
+            })
+        }
 
-            override fun onAddTrack(
-                receiver: org.webrtc.RtpReceiver,
-                streams: Array<out org.webrtc.MediaStream>
-            ) {}
-
-            override fun onTrack(
-                transceiver: org.webrtc.RtpTransceiver
-            ) {}
+        try {
+            val bytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
+            channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        } catch (exception: Exception) {
+            Log.w(TAG, "Unable to send control state", exception)
         }
     }
 
     // --------------------------------------------------
-    // RECEIVE REMOTE ICE CANDIDATES
+    // STATS + DEVICE MONITORING
+    // --------------------------------------------------
+
+    private fun startMonitoring() {
+        scope.launch {
+            while (isActive && !disposed) {
+                _deviceStatus.value = deviceStatusReader.read()
+                peerConnection?.getStats { report -> handleStats(report) }
+                delay(1000)
+                sendState()
+            }
+        }
+    }
+
+    private fun handleStats(report: RTCStatsReport) {
+        var next: StreamStats? = null
+
+        report.statsMap.values.forEach { stat ->
+            if (stat.type != "outbound-rtp") return@forEach
+            val members = stat.members
+            if (members["kind"] != "video") return@forEach
+
+            val bytesSent = (members["bytesSent"] as? Number)?.toDouble() ?: 0.0
+            val timestamp = stat.timestampUs
+            var bitrate = 0
+            if (lastStatsTimestampUs > 0 && timestamp > lastStatsTimestampUs) {
+                val seconds = (timestamp - lastStatsTimestampUs) / 1_000_000.0
+                bitrate = (((bytesSent - lastBytesSent) * 8 / seconds) / 1000).toInt().coerceAtLeast(0)
+            }
+            lastBytesSent = bytesSent
+            lastStatsTimestampUs = timestamp
+
+            val codecId = members["codecId"] as? String
+            val codec = codecId?.let { report.statsMap[it]?.members?.get("mimeType") as? String }
+                ?.substringAfter("/") ?: ""
+
+            next = StreamStats(
+                width = (members["frameWidth"] as? Number)?.toInt() ?: 0,
+                height = (members["frameHeight"] as? Number)?.toInt() ?: 0,
+                fps = (members["framesPerSecond"] as? Number)?.toDouble() ?: 0.0,
+                bitrateKbps = bitrate,
+                codec = codec,
+                encoder = members["encoderImplementation"] as? String ?: "",
+                qualityLimitation = members["qualityLimitationReason"] as? String ?: "none",
+                connected = true
+            )
+        }
+
+        next?.let { stats -> mainHandler.post { if (!disposed) _streamStats.value = stats } }
+    }
+
+    // --------------------------------------------------
+    // PEER CONNECTION OBSERVER
+    // --------------------------------------------------
+
+    private fun createPeerConnectionObserver(): PeerConnection.Observer = object : PeerConnection.Observer {
+
+        override fun onSignalingChange(state: PeerConnection.SignalingState) {
+            Log.d(TAG, "Signaling state: $state")
+        }
+
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            Log.d(TAG, "ICE connection state: $state")
+            when (state) {
+                PeerConnection.IceConnectionState.CONNECTED,
+                PeerConnection.IceConnectionState.COMPLETED -> onStatusChanged("Live on desktop")
+                PeerConnection.IceConnectionState.DISCONNECTED -> onStatusChanged("Video connection interrupted...")
+                PeerConnection.IceConnectionState.FAILED -> {
+                    onStatusChanged("Video connection failed – reconnecting")
+                    mainHandler.post { if (!disposed) onConnectionLost() }
+                }
+                else -> Unit
+            }
+        }
+
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
+
+        override fun onIceCandidate(candidate: IceCandidate) {
+            if (disposed) return
+            val payload = JSONObject().apply {
+                put("candidate", candidate.sdp)
+                put("sdpMid", candidate.sdpMid ?: "")
+                put("sdpMLineIndex", candidate.sdpMLineIndex)
+            }
+            if (!signalingClient.sendSignalingMessage("ICE_CANDIDATE", payload)) {
+                Log.w(TAG, "Unable to send ICE candidate")
+            }
+        }
+
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
+        override fun onAddStream(stream: org.webrtc.MediaStream) {}
+        override fun onRemoveStream(stream: org.webrtc.MediaStream) {}
+
+        override fun onDataChannel(channel: DataChannel) {
+            Log.d(TAG, "Data channel received: ${channel.label()}")
+            if (channel.label() == "control") {
+                mainHandler.post { if (!disposed) attachControlChannel(channel) }
+            }
+        }
+
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: org.webrtc.RtpReceiver, streams: Array<out org.webrtc.MediaStream>) {}
+        override fun onTrack(transceiver: org.webrtc.RtpTransceiver) {}
+    }
+
+    // --------------------------------------------------
+    // ICE
     // --------------------------------------------------
 
     private fun handleRemoteIceCandidate(message: JSONObject) {
-
         val candidateText = message.optString("candidate")
-
         if (candidateText.isBlank()) return
 
         val candidate = IceCandidate(
@@ -673,84 +706,66 @@ class WebRTCManager(
         )
 
         val connection = peerConnection
-
         if (!remoteDescriptionSet || connection == null) {
-            synchronized(pendingIceCandidates) {
-                pendingIceCandidates.add(candidate)
-            }
-
-            Log.d(TAG, "ICE candidate queued")
-
+            synchronized(pendingIceCandidates) { pendingIceCandidates.add(candidate) }
             return
         }
 
-        val added = connection.addIceCandidate(candidate)
-
-        if (!added) {
+        if (!connection.addIceCandidate(candidate)) {
             Log.w(TAG, "Unable to add remote ICE candidate")
         }
     }
 
     private fun applyPendingIceCandidates() {
-
         val connection = peerConnection ?: return
-
         val candidates = synchronized(pendingIceCandidates) {
             val copy = pendingIceCandidates.toList()
             pendingIceCandidates.clear()
             copy
         }
-
-        candidates.forEach { candidate ->
-            val added = connection.addIceCandidate(candidate)
-
-            if (!added) {
-                Log.w(TAG, "Unable to apply queued ICE candidate")
-            }
-        }
-
-        Log.d(TAG, "Applied ${candidates.size} queued ICE candidates")
+        candidates.forEach { connection.addIceCandidate(it) }
     }
 
     // --------------------------------------------------
-    // STOP STREAMING
+    // STOP / RELEASE
     // --------------------------------------------------
 
     @Synchronized
     fun stop() {
         if (disposed) return
-
-        Log.d(TAG, "Stopping WebRTC")
-
         release()
-
         onStatusChanged("Video streaming stopped")
     }
 
-    // --------------------------------------------------
-    // RELEASE RESOURCES
-    // --------------------------------------------------
-
     @Synchronized
     fun release() {
+        if (disposed && factory == null) return
         disposed = true
+        scope.cancel()
 
-        // Detach and release the Android preview renderer.
-        detachLocalPreviewRenderer()
+        mainHandler.post { detachLocalPreviewRenderer() }
 
         try {
-            cameraCapturer?.stopCapture()
+            capturer?.stop()
         } catch (exception: Exception) {
             Log.w(TAG, "Camera stop error", exception)
         }
+        capturer = null
 
-        cameraCapturer?.dispose()
-        cameraCapturer = null
-        isFrontCamera = false
+        controlChannel?.let {
+            try {
+                it.unregisterObserver()
+                it.close()
+                it.dispose()
+            } catch (_: Exception) {
+            }
+        }
+        controlChannel = null
 
         peerConnection?.close()
         peerConnection?.dispose()
         peerConnection = null
+        videoSender = null
 
         videoTrack?.dispose()
         videoTrack = null
@@ -758,21 +773,24 @@ class WebRTCManager(
         videoSource?.dispose()
         videoSource = null
 
-        surfaceTextureHelper?.dispose()
-        surfaceTextureHelper = null
-
         factory?.dispose()
         factory = null
 
-        eglBase?.release()
+        // Release EGL after the renderer has been detached on the main thread.
+        val egl = eglBase
         eglBase = null
+        mainHandler.post { egl?.release() }
 
         remoteDescriptionSet = false
-
-        synchronized(pendingIceCandidates) {
-            pendingIceCandidates.clear()
-        }
+        synchronized(pendingIceCandidates) { pendingIceCandidates.clear() }
 
         Log.d(TAG, "WebRTC resources released")
+    }
+
+    private open class SimpleSdpObserver : SdpObserver {
+        override fun onCreateSuccess(description: SessionDescription?) {}
+        override fun onSetSuccess() {}
+        override fun onCreateFailure(error: String?) {}
+        override fun onSetFailure(error: String?) {}
     }
 }
