@@ -1481,3 +1481,37 @@ button:disabled {
     font-size: 11px;
     user-select: text;
 }
+
+
+/* --------------------------------------------------
+   MINIMAL CHURCH STREAM LOGO OVERLAY
+   -------------------------------------------------- */
+
+.stream-logo-bug {
+    position: absolute;
+    z-index: 5;
+    min-width: 74px;
+    max-width: 240px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.stream-logo-bug--bare {
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: none;
+    padding: 0;
+}
+
+.stream-logo-bug img {
+    width: 100%;
+    height: auto;
+    display: block;
+}

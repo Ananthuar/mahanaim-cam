@@ -1,6 +1,6 @@
 # MAHANAIM CAM — Complete Step-by-Step User Guide
 
-**Turn any Android phone into a clear, watermark-free wireless camera for your church's laptop and OBS Studio.**
+**Turn any Android phone into a clear wireless camera for your church's laptop and OBS Studio — featuring minimal Mahanaim Gospel Ministries branding on the live stream.**
 *No technical background needed. No internet data used during streaming. 100% free.*
 
 ---
@@ -147,6 +147,7 @@ You can control almost everything **from the laptop** without walking over to to
   - **White Balance:** Match warm church lights (`Tungsten`, `Fluorescent`, `Daylight`, `Cloudy`, or `Auto`) and lock it with **WB Lock**.
   - **Low-Light & EIS:** Turn on **Low-Light** for dimly lit halls, or **EIS** for smoother handheld shots.
   - **Orientation Lock:** Lock to `Landscape` so a tilted tripod never flips the video sideways.
+- **Church Stream Logo (Right side under Video adjust):** Your **Mahanaim Gospel Ministries** logo appears automatically in the corner of the live stream, OBS Studio output, recordings, and snapshots. You can move it between corners (`Bottom-R`, `Top-R`, `Bottom-L`, `Top-L`), pick `Minimal / Medium / Large`, adjust opacity, or toggle the light frosted backdrop pill.
 - **Quick Actions (Bottom Center):**
   - **Record:** Save the sermon directly to a `.webm` video file on your laptop.
   - **Snapshot:** Save a crisp `.png` photo straight from the live camera.

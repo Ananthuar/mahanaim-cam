@@ -12,8 +12,8 @@ All WebRTC signaling MUST be done via the local WebSocket server running inside 
 ### 2. No Paid Services
 Do not add dependencies or integrations that require a paid subscription, API key purchase, or account with a commercial SaaS provider.
 
-### 3. No Watermarks
-The video output must never contain any overlaid watermarks, logos, or branding from dependencies. Evaluate all WebRTC libraries for watermark-free license terms.
+### 3. Minimal Church Branding Only
+The video output displays only the minimal **Mahanaim Gospel Ministries** stream logo — never third-party ads, trial banners, or vendor branding from dependencies. Evaluate all WebRTC libraries for clean open-source license terms.
 
 ### 4. No Custom Windows Virtual Camera Driver
 For Milestone 1–3, OBS Virtual Camera is the only output mechanism to Google Meet. Do not design or implement a custom Windows DirectShow filter or KSCATEGORY_VIDEO_CAMERA driver.

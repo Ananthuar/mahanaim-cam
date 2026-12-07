@@ -1,8 +1,8 @@
 # MAHANAIM CAM
 
-**Free · Open-source · Watermark-free smartphone webcam for churches and creators**
+**Free · Open-source · Church-branded smartphone webcam for Mahanaim Gospel Ministries**
 
-Turn your Android phone into a wireless webcam for your desktop. Stream locally using WebRTC, with no cloud dependency, subscription, or watermark.
+Turn your Android phone into a wireless webcam for your desktop. Stream locally using WebRTC with minimal **Mahanaim Gospel Ministries** stream branding — no cloud dependency, subscription, or third-party branding.
 
 > **v1.0.0 Released!** High-quality zero-copy WebRTC streaming, full remote camera controls, OBS Studio integration (Browser Source with Automatic ON AIR Tally, DroidCam-style HTTP `/video` feed, and Linux Virtual Webcam), and ready-to-install Windows & Android packages.
 
@@ -32,7 +32,7 @@ The long-term goal is to make the phone camera available in OBS Studio and, thro
 ### Core goals
 
 - **Free and open source** — no subscription or account required.
-- **Watermark-free** — clean video output.
+- **Minimal church branding** — subtle Mahanaim Gospel Ministries corner logo on the live stream, OBS output, recordings, and snapshots (with position, size, opacity, and backdrop controls).
 - **Local streaming** — no cloud-based video transmission.
 - **Wireless connectivity** — connect devices over a local network or mobile hotspot.
 - **WebRTC transport** — real-time video communication.

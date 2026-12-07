@@ -1,4 +1,6 @@
+import * as fs from 'fs';
 import * as http from 'http';
+import * as path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 
 export interface ObsSignalMessage {
@@ -10,6 +12,7 @@ export interface ObsSignalMessage {
         | 'SDP_ANSWER'
         | 'ICE_CANDIDATE'
         | 'STYLE_UPDATE'
+        | 'LOGO_UPDATE'
         | 'OBS_TALLY'
         | 'MJPEG_CLIENTS_CHANGED';
     sdp?: string;
@@ -50,6 +53,36 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       object-fit: contain;
       background: #000;
     }
+    #church-logo-bug {
+      position: fixed;
+      z-index: 10;
+      right: 2%;
+      bottom: 2.5%;
+      width: 11%;
+      min-width: 96px;
+      max-width: 320px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(8px);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      opacity: 0.92;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #church-logo-bug.no-backdrop {
+      background: transparent;
+      backdrop-filter: none;
+      box-shadow: none;
+      padding: 0;
+    }
+    #church-logo-bug img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
     #standby {
       position: fixed;
       inset: 0;
@@ -60,20 +93,33 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       background: radial-gradient(circle at 50% 35%, #162235, #0b0f19 72%);
       color: #8b93a8;
       text-align: center;
-      gap: 10px;
+      gap: 14px;
     }
-    .mark { font-size: 38px; color: #d2b36c; opacity: 0.85; }
-    .title { font-size: 20px; font-weight: 700; letter-spacing: 1.5px; color: #f4f5f7; }
+    .standby-logo {
+      background: rgba(255, 255, 255, 0.92);
+      padding: 12px 20px;
+      border-radius: 14px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+    }
+    .standby-logo img {
+      width: 180px;
+      height: auto;
+      display: block;
+    }
     .subtitle { font-size: 13px; color: #8fa0b5; }
   </style>
 </head>
 <body>
   <div id="video-container">
     <video id="remote-video" autoplay playsinline muted></video>
+    <div id="church-logo-bug">
+      <img src="/church-logo.png" alt="Mahanaim Gospel Ministries" />
+    </div>
   </div>
   <div id="standby">
-    <div class="mark">✦</div>
-    <div class="title">MAHANAIM CAM</div>
+    <div class="standby-logo">
+      <img src="/church-logo.png" alt="Mahanaim Gospel Ministries" />
+    </div>
     <div class="subtitle" id="status-text">Waiting for camera stream…</div>
   </div>
   <script>
@@ -83,6 +129,7 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       const container = document.getElementById('video-container');
       const standby = document.getElementById('standby');
       const statusText = document.getElementById('status-text');
+      const logoBug = document.getElementById('church-logo-bug');
 
       const transparentStandby = params.get('bg') === 'transparent' || params.get('standby') === '0';
       if (params.get('fit') === 'cover') {
@@ -90,6 +137,24 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       }
       if (transparentStandby) {
         standby.style.display = 'none';
+      }
+
+      const SIZE_MAP = { sm: '11%', md: '15%', lg: '20%' };
+
+      function applyLogoConfig(cfg) {
+        if (!logoBug || !cfg) return;
+        const pos = cfg.position || 'bottom-right';
+        logoBug.style.top = pos.startsWith('top') ? '2.5%' : 'auto';
+        logoBug.style.bottom = pos.startsWith('bottom') ? '2.5%' : 'auto';
+        logoBug.style.left = pos.endsWith('left') ? '2%' : 'auto';
+        logoBug.style.right = pos.endsWith('right') ? '2%' : 'auto';
+        logoBug.style.width = SIZE_MAP[cfg.size] || '11%';
+        logoBug.style.opacity = String(typeof cfg.opacity === 'number' ? cfg.opacity : 0.92);
+        if (cfg.backdrop === false) {
+          logoBug.classList.add('no-backdrop');
+        } else {
+          logoBug.classList.remove('no-backdrop');
+        }
       }
 
       let ws = null;
@@ -128,8 +193,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
         }
       }
 
-      // Automatic OBS Studio Tally integration: when OBS switches to/from a scene
-      // containing this Browser Source, notify Studio so the phone's ON AIR tally lights up.
       function bindObsStudioTally() {
         window.addEventListener('obsSourceActiveChanged', function (event) {
           send({ type: 'OBS_TALLY', active: Boolean(event && event.detail && event.detail.active) });
@@ -197,6 +260,8 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
             } else if (msg.type === 'STYLE_UPDATE') {
               if (typeof msg.filter === 'string') video.style.filter = msg.filter;
               if (typeof msg.transform === 'string') video.style.transform = msg.transform;
+            } else if (msg.type === 'LOGO_UPDATE') {
+              applyLogoConfig(msg);
             } else if (msg.type === 'STREAM_STOPPED') {
               closePeer();
               showStandby('Waiting for camera stream…');
@@ -220,13 +285,33 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
+function loadChurchLogo(): Buffer | null {
+    const candidates = [
+        path.resolve(__dirname, '../../resources/church-logo.png'),
+        path.resolve(__dirname, '../../../resources/church-logo.png'),
+        path.resolve(process.cwd(), 'resources/church-logo.png'),
+        path.resolve(process.cwd(), 'apps/windows-studio/resources/church-logo.png'),
+    ];
+    for (const candidate of candidates) {
+        try {
+            if (fs.existsSync(candidate)) {
+                return fs.readFileSync(candidate);
+            }
+        } catch {
+            // Try next candidate path.
+        }
+    }
+    return null;
+}
+
 /**
  * Local HTTP + WebSocket server that powers OBS Studio integration:
- *  - GET /             -> Live WebRTC OBS Browser Source (with Auto-Tally + ?fit=cover&bg=transparent)
- *  - GET /video        -> DroidCam-compatible HTTP MJPEG stream (for OBS Media Source / VLC Source)
- *  - GET /mjpeg        -> Alias for /video
- *  - GET /snapshot.jpg -> Latest JPEG still frame
- *  - WS  /ws           -> Local WebRTC signaling between Desktop Studio and OBS Browser Source viewers
+ *  - GET /                -> Live WebRTC OBS Browser Source (with Auto-Tally + minimal church logo)
+ *  - GET /church-logo.png -> Mahanaim Gospel Ministries stream logo
+ *  - GET /video           -> DroidCam-compatible HTTP MJPEG stream (with church logo baked in)
+ *  - GET /mjpeg           -> Alias for /video
+ *  - GET /snapshot.jpg    -> Latest JPEG still frame
+ *  - WS  /ws              -> Local WebRTC signaling between Desktop Studio and OBS viewers
  */
 export class ObsSourceServer {
     private _server: http.Server | null = null;
@@ -236,10 +321,13 @@ export class ObsSourceServer {
     private readonly _viewers = new Map<string, WebSocket>();
     private readonly _mjpegClients = new Set<http.ServerResponse>();
     private _latestJpeg: Buffer | null = null;
+    private _churchLogoPng: Buffer | null = null;
+    private _lastLogoConfig: Record<string, unknown> | null = null;
     private _onSignal: ((message: ObsSignalMessage) => void) | null = null;
 
     constructor(port: number) {
         this._port = port;
+        this._churchLogoPng = loadChurchLogo();
     }
 
     setSignalHandler(handler: (message: ObsSignalMessage) => void): void {
@@ -254,6 +342,9 @@ export class ObsSourceServer {
     }
 
     broadcast(payload: Record<string, unknown>): void {
+        if (payload.type === 'LOGO_UPDATE') {
+            this._lastLogoConfig = payload;
+        }
         const serialized = JSON.stringify(payload);
         for (const socket of this._viewers.values()) {
             if (socket.readyState === WebSocket.OPEN) {
@@ -278,7 +369,6 @@ export class ObsSourceServer {
                 this.notifyMjpegCount();
                 continue;
             }
-            // Drop frame for slow consumers instead of building up latency.
             if (res.writableLength > 512 * 1024) continue;
             try {
                 res.write(header);
@@ -311,6 +401,25 @@ export class ObsSourceServer {
         return new Promise((resolve, reject) => {
             this._server = http.createServer((req, res) => {
                 const pathname = (req.url ?? '/').split('?')[0];
+
+                if (pathname === '/church-logo.png') {
+                    if (!this._churchLogoPng) {
+                        this._churchLogoPng = loadChurchLogo();
+                    }
+                    if (!this._churchLogoPng) {
+                        res.writeHead(404, { 'Content-Type': 'text/plain' });
+                        res.end('Logo not found');
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': 'image/png',
+                        'Content-Length': this._churchLogoPng.length,
+                        'Cache-Control': 'public, max-age=3600',
+                        'Access-Control-Allow-Origin': '*',
+                    });
+                    res.end(this._churchLogoPng);
+                    return;
+                }
 
                 if (pathname === '/video' || pathname === '/mjpeg') {
                     res.writeHead(200, {
@@ -374,6 +483,9 @@ export class ObsSourceServer {
                 this._viewers.set(viewerId, ws);
 
                 console.log(`[ObsSourceServer] Viewer connected: ${viewerId} (total=${this._viewers.size})`);
+                if (this._lastLogoConfig) {
+                    ws.send(JSON.stringify(this._lastLogoConfig));
+                }
                 this._onSignal?.({ viewerId, type: 'VIEWER_JOINED' });
 
                 ws.on('message', (data: Buffer) => {

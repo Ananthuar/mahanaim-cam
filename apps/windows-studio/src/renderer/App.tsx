@@ -3,6 +3,15 @@ import { QRCodeSVG } from 'qrcode.react';
 import type { SignalingMessage } from '@mahanaim-cam/protocol';
 
 import StatusBar from './components/StatusBar';
+import churchLogoUrl from './assets/church-logo.png';
+import {
+    defaultStreamLogoConfig,
+    drawChurchLogoOnCanvas,
+    LOGO_WIDTH_PERCENT,
+    type LogoPosition,
+    type LogoSize,
+    type StreamLogoConfig,
+} from './lib/logoOverlay';
 import {
     defaultRemoteCameraState,
     preferH264Codec,
@@ -90,6 +99,7 @@ export default function App() {
     const [mirrorH, setMirrorH] = useState(false);
     const [flipV, setFlipV] = useState(false);
     const [rotation, setRotation] = useState(0);
+    const [logoConfig, setLogoConfig] = useState<StreamLogoConfig>(defaultStreamLogoConfig);
 
     // Studio helpers
     const [showStats, setShowStats] = useState(true);
@@ -115,7 +125,11 @@ export default function App() {
 
     // Local recording refs
     const recorderRef = useRef<MediaRecorder | null>(null);
+    const recordingTimerRef = useRef<number | null>(null);
     const recordedChunksRef = useRef<Blob[]>([]);
+    const logoImgRef = useRef<HTMLImageElement | null>(null);
+    const logoConfigRef = useRef<StreamLogoConfig>(logoConfig);
+    logoConfigRef.current = logoConfig;
 
     const previousBytesRef = useRef(0);
     const previousTimestampRef = useRef(0);
@@ -155,6 +169,20 @@ export default function App() {
             transform: previewTransform,
         });
     }, [previewFilter, previewTransform]);
+
+    useEffect(() => {
+        const img = new Image();
+        img.src = churchLogoUrl;
+        logoImgRef.current = img;
+    }, []);
+
+    useEffect(() => {
+        if (!window.mahanaim?.broadcastObsMessage) return;
+        void window.mahanaim.broadcastObsMessage({
+            type: 'LOGO_UPDATE',
+            ...logoConfig,
+        });
+    }, [logoConfig]);
 
     // --------------------------------------------------
     // LOAD / REFRESH DESKTOP CONNECTION INFORMATION
@@ -278,6 +306,10 @@ export default function App() {
                 type: 'STYLE_UPDATE',
                 filter: previewStyleRef.current.filter,
                 transform: previewStyleRef.current.transform,
+            });
+            await window.mahanaim.sendObsMessage(viewerId, {
+                type: 'LOGO_UPDATE',
+                ...logoConfigRef.current,
             });
         } catch (error) {
             console.warn('[OBS Relay] Failed to publish to viewer:', viewerId, error);
@@ -404,6 +436,7 @@ export default function App() {
             ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
             ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
             ctx.restore();
+            drawChurchLogoOnCanvas(ctx, canvas.width, canvas.height, logoImgRef.current, logoConfigRef.current);
 
             encoding = true;
             canvas.toBlob(
@@ -433,6 +466,10 @@ export default function App() {
     // --------------------------------------------------
 
     const stopRecording = useCallback(() => {
+        if (recordingTimerRef.current !== null) {
+            window.clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = null;
+        }
         const recorder = recorderRef.current;
         if (recorder && recorder.state !== 'inactive') {
             recorder.stop();
@@ -448,7 +485,8 @@ export default function App() {
             return;
         }
         const stream = remoteStreamRef.current;
-        if (!stream || typeof MediaRecorder === 'undefined') {
+        const video = videoRef.current;
+        if (!stream || !video || typeof MediaRecorder === 'undefined') {
             showToast('Recording unavailable');
             return;
         }
@@ -461,8 +499,40 @@ export default function App() {
         ].find(type => MediaRecorder.isTypeSupported(type));
 
         try {
+            // Composite live video + filters + minimal church logo so recordings carry the ministry brand.
+            const recCanvas = document.createElement('canvas');
+            const swap = rotation % 180 !== 0;
+            recCanvas.width = Math.max(2, swap ? video.videoHeight : video.videoWidth) || 1280;
+            recCanvas.height = Math.max(2, swap ? video.videoWidth : video.videoHeight) || 720;
+            const recCtx = recCanvas.getContext('2d');
+
+            const drawRecordingFrame = () => {
+                if (!recCtx || !video || video.readyState < 2 || video.videoWidth === 0) return;
+                const s = rotation % 180 !== 0;
+                const tw = s ? video.videoHeight : video.videoWidth;
+                const th = s ? video.videoWidth : video.videoHeight;
+                if (recCanvas.width !== tw || recCanvas.height !== th) {
+                    recCanvas.width = tw;
+                    recCanvas.height = th;
+                }
+                recCtx.save();
+                recCtx.filter = previewStyleRef.current.filter;
+                recCtx.translate(recCanvas.width / 2, recCanvas.height / 2);
+                if (rotation !== 0) recCtx.rotate((rotation * Math.PI) / 180);
+                recCtx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
+                recCtx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
+                recCtx.restore();
+                drawChurchLogoOnCanvas(recCtx, recCanvas.width, recCanvas.height, logoImgRef.current, logoConfigRef.current);
+            };
+
+            drawRecordingFrame();
+            const recordStream = recCanvas.captureStream ? recCanvas.captureStream(30) : stream;
+            if (recCanvas.captureStream) {
+                recordingTimerRef.current = window.setInterval(drawRecordingFrame, 33);
+            }
+
             recordedChunksRef.current = [];
-            const recorder = new MediaRecorder(stream, {
+            const recorder = new MediaRecorder(recordStream, {
                 mimeType,
                 videoBitsPerSecond: 8_000_000,
             });
@@ -489,7 +559,7 @@ export default function App() {
             console.error('[Recorder] Failed to start:', error);
             showToast('Unable to start recording');
         }
-    }, [isRecording, showToast, stopRecording]);
+    }, [flipV, isRecording, mirrorH, rotation, showToast, stopRecording]);
 
     useEffect(() => {
         if (!isRecording) return;
@@ -512,11 +582,14 @@ export default function App() {
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
+        ctx.save();
         ctx.filter = previewFilter;
         ctx.translate(canvas.width / 2, canvas.height / 2);
         if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
         ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
         ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
+        ctx.restore();
+        drawChurchLogoOnCanvas(ctx, canvas.width, canvas.height, logoImgRef.current, logoConfigRef.current);
 
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const link = document.createElement('a');
@@ -1098,6 +1171,22 @@ export default function App() {
                             )}
 
                             {isStreaming && (
+                                <div
+                                    className={`stream-logo-bug ${logoConfig.backdrop ? '' : 'stream-logo-bug--bare'}`}
+                                    style={{
+                                        top: logoConfig.position.startsWith('top') ? '2.5%' : 'auto',
+                                        bottom: logoConfig.position.startsWith('bottom') ? '2.5%' : 'auto',
+                                        left: logoConfig.position.endsWith('left') ? '2%' : 'auto',
+                                        right: logoConfig.position.endsWith('right') ? '2%' : 'auto',
+                                        width: `${LOGO_WIDTH_PERCENT[logoConfig.size]}%`,
+                                        opacity: logoConfig.opacity,
+                                    }}
+                                >
+                                    <img src={churchLogoUrl} alt="Mahanaim Gospel Ministries" />
+                                </div>
+                            )}
+
+                            {isStreaming && (
                                 <>
                                     <div className="video-overlay video-overlay--top">
                                         <div className="device-label">
@@ -1483,6 +1572,74 @@ export default function App() {
                         <button className="text-button adjustment-reset" onClick={resetAdjustments}>
                             Reset adjustments
                         </button>
+
+                        {/* STREAM CHURCH LOGO SETTINGS */}
+                        <div className="remote-group" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                            <span className="eyebrow">CHURCH STREAM LOGO</span>
+                            <div className="chip-row">
+                                {([
+                                    ['bottom-right', 'Bottom-R'],
+                                    ['top-right', 'Top-R'],
+                                    ['bottom-left', 'Bottom-L'],
+                                    ['top-left', 'Top-L'],
+                                ] as [LogoPosition, string][]).map(([pos, label]) => (
+                                    <button
+                                        key={pos}
+                                        className={`chip ${logoConfig.position === pos ? 'chip--active' : ''}`}
+                                        onClick={() => setLogoConfig(prev => ({ ...prev, position: pos }))}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <div className="chip-row">
+                                {([
+                                    ['sm', 'Minimal'],
+                                    ['md', 'Medium'],
+                                    ['lg', 'Large'],
+                                ] as [LogoSize, string][]).map(([sz, label]) => (
+                                    <button
+                                        key={sz}
+                                        className={`chip ${logoConfig.size === sz ? 'chip--active' : ''}`}
+                                        onClick={() => setLogoConfig(prev => ({ ...prev, size: sz }))}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <div className="adjustment-slider" style={{ marginTop: 4 }}>
+                                <div className="adjustment-slider__heading">
+                                    <label>Logo Opacity</label>
+                                    <span>{Math.round(logoConfig.opacity * 100)}%</span>
+                                </div>
+                                <input
+                                    type="range"
+                                    min={30}
+                                    max={100}
+                                    step={5}
+                                    value={Math.round(logoConfig.opacity * 100)}
+                                    onChange={e =>
+                                        setLogoConfig(prev => ({
+                                            ...prev,
+                                            opacity: Number(e.target.value) / 100,
+                                        }))
+                                    }
+                                />
+                            </div>
+
+                            <div className="output-item" style={{ marginTop: 4 }}>
+                                <div>
+                                    <strong>Light backdrop pill</strong>
+                                    <small>Readable on dark stages</small>
+                                </div>
+                                <Toggle
+                                    checked={logoConfig.backdrop}
+                                    onChange={backdrop => setLogoConfig(prev => ({ ...prev, backdrop }))}
+                                />
+                            </div>
+                        </div>
                     </section>
 
                     {/* OBS & OUTPUT SETTINGS */}
