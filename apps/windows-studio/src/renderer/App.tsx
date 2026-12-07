@@ -7,7 +7,6 @@ import churchLogoUrl from './assets/church-logo.png';
 import {
     defaultStreamLogoConfig,
     drawChurchLogoOnCanvas,
-    LOGO_WIDTH_PERCENT,
     type LogoPosition,
     type LogoSize,
     type StreamLogoConfig,
@@ -113,6 +112,8 @@ export default function App() {
     const [focusRing, setFocusRing] = useState<{ x: number; y: number } | null>(null);
 
     const videoRef = useRef<HTMLVideoElement>(null);
+    const stageCanvasRef = useRef<HTMLCanvasElement>(null);
+    const outputStreamRef = useRef<MediaStream | null>(null);
     const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
     const controlChannelRef = useRef<RTCDataChannel | null>(null);
     const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -123,13 +124,14 @@ export default function App() {
     const obsPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
     const obsViewersRef = useRef<Set<string>>(new Set());
 
-    // Local recording refs
+    // Local recording & logo refs
     const recorderRef = useRef<MediaRecorder | null>(null);
-    const recordingTimerRef = useRef<number | null>(null);
     const recordedChunksRef = useRef<Blob[]>([]);
     const logoImgRef = useRef<HTMLImageElement | null>(null);
     const logoConfigRef = useRef<StreamLogoConfig>(logoConfig);
     logoConfigRef.current = logoConfig;
+    const transformRef = useRef({ mirrorH, flipV, rotation });
+    transformRef.current = { mirrorH, flipV, rotation };
 
     const previousBytesRef = useRef(0);
     const previousTimestampRef = useRef(0);
@@ -162,27 +164,54 @@ export default function App() {
     previewStyleRef.current = { filter: previewFilter, transform: previewTransform };
 
     useEffect(() => {
-        if (!window.mahanaim?.broadcastObsMessage) return;
-        void window.mahanaim.broadcastObsMessage({
-            type: 'STYLE_UPDATE',
-            filter: previewFilter,
-            transform: previewTransform,
-        });
-    }, [previewFilter, previewTransform]);
-
-    useEffect(() => {
         const img = new Image();
         img.src = churchLogoUrl;
         logoImgRef.current = img;
     }, []);
 
-    useEffect(() => {
-        if (!window.mahanaim?.broadcastObsMessage) return;
-        void window.mahanaim.broadcastObsMessage({
-            type: 'LOGO_UPDATE',
-            ...logoConfig,
-        });
-    }, [logoConfig]);
+    // Returns the composited video MediaStream (live video + adjustments + background-less
+    // church logo baked directly inside the video frames, just like DroidCam).
+    const getCompositedOutputStream = useCallback((): MediaStream | null => {
+        const canvas = stageCanvasRef.current;
+        if (canvas && typeof canvas.captureStream === 'function') {
+            if (!outputStreamRef.current) {
+                outputStreamRef.current = canvas.captureStream(30);
+            }
+            return outputStreamRef.current;
+        }
+        return remoteStreamRef.current;
+    }, []);
+
+    const drawStageFrame = useCallback(() => {
+        const video = videoRef.current;
+        const canvas = stageCanvasRef.current;
+        if (!video || !canvas || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+            return false;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return false;
+
+        const { mirrorH: mH, flipV: fV, rotation: rot } = transformRef.current;
+        const swap = rot % 180 !== 0;
+        const targetW = swap ? video.videoHeight : video.videoWidth;
+        const targetH = swap ? video.videoWidth : video.videoHeight;
+
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+        }
+
+        ctx.save();
+        ctx.filter = previewStyleRef.current.filter;
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        if (rot !== 0) ctx.rotate((rot * Math.PI) / 180);
+        ctx.scale(mH ? -1 : 1, fV ? -1 : 1);
+        ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
+        ctx.restore();
+
+        drawChurchLogoOnCanvas(ctx, canvas.width, canvas.height, logoImgRef.current, logoConfigRef.current);
+        return true;
+    }, []);
 
     // --------------------------------------------------
     // LOAD / REFRESH DESKTOP CONNECTION INFORMATION
@@ -302,15 +331,6 @@ export default function App() {
                 type: 'SDP_OFFER',
                 sdp: offer.sdp ?? '',
             });
-            await window.mahanaim.sendObsMessage(viewerId, {
-                type: 'STYLE_UPDATE',
-                filter: previewStyleRef.current.filter,
-                transform: previewStyleRef.current.transform,
-            });
-            await window.mahanaim.sendObsMessage(viewerId, {
-                type: 'LOGO_UPDATE',
-                ...logoConfigRef.current,
-            });
         } catch (error) {
             console.warn('[OBS Relay] Failed to publish to viewer:', viewerId, error);
             closeObsPeer(viewerId);
@@ -343,8 +363,9 @@ export default function App() {
                 case 'VIEWER_JOINED': {
                     obsViewersRef.current.add(signal.viewerId);
                     setObsViewerCount(obsViewersRef.current.size);
-                    if (remoteStreamRef.current) {
-                        await publishStreamToObsViewer(signal.viewerId, remoteStreamRef.current);
+                    const stream = remoteStreamRef.current ? getCompositedOutputStream() : null;
+                    if (stream) {
+                        await publishStreamToObsViewer(signal.viewerId, stream);
                     }
                     break;
                 }
@@ -399,13 +420,54 @@ export default function App() {
             unsubscribe();
             unsubscribeVcam();
         };
-    }, [closeObsPeer, publishStreamToObsViewer]);
+    }, [closeObsPeer, getCompositedOutputStream, publishStreamToObsViewer]);
+
+    // --------------------------------------------------
+    // UNIFIED VIDEO COMPOSITING LOOP (VIDEO + TRANSPARENT CHURCH LOGO)
+    // --------------------------------------------------
+
+    const isStreaming = Boolean(pairedDevice);
+
+    useEffect(() => {
+        if (!isStreaming) return;
+
+        let cancelled = false;
+        let rvfcHandle: number | null = null;
+        const video = videoRef.current as (HTMLVideoElement & {
+            requestVideoFrameCallback?: (cb: () => void) => number;
+            cancelVideoFrameCallback?: (id: number) => void;
+        }) | null;
+
+        const onVideoFrame = () => {
+            if (cancelled) return;
+            drawStageFrame();
+            if (video?.requestVideoFrameCallback) {
+                rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+            }
+        };
+
+        if (video?.requestVideoFrameCallback) {
+            rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+        }
+
+        // Fallback timer keeps compositing active even when window is minimized.
+        const fallbackTimer = window.setInterval(() => {
+            if (!cancelled) drawStageFrame();
+        }, 33);
+
+        return () => {
+            cancelled = true;
+            window.clearInterval(fallbackTimer);
+            if (rvfcHandle !== null && video?.cancelVideoFrameCallback) {
+                video.cancelVideoFrameCallback(rvfcHandle);
+            }
+        };
+    }, [drawStageFrame, isStreaming]);
 
     // --------------------------------------------------
     // ON-DEMAND JPEG FRAME PUMP FOR OBS /video & VIRTUAL CAMERA
     // --------------------------------------------------
 
-    const isStreaming = Boolean(pairedDevice);
     const framePumpActive = isStreaming && (mjpegClientCount > 0 || Boolean(vcamStatus?.running));
 
     useEffect(() => {
@@ -413,30 +475,11 @@ export default function App() {
 
         let cancelled = false;
         let encoding = false;
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
 
         const timer = window.setInterval(() => {
-            if (cancelled || encoding || !ctx) return;
-            const video = videoRef.current;
-            if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
-
-            const swap = rotation % 180 !== 0;
-            const targetW = swap ? video.videoHeight : video.videoWidth;
-            const targetH = swap ? video.videoWidth : video.videoHeight;
-            if (canvas.width !== targetW || canvas.height !== targetH) {
-                canvas.width = targetW;
-                canvas.height = targetH;
-            }
-
-            ctx.save();
-            ctx.filter = previewStyleRef.current.filter;
-            ctx.translate(canvas.width / 2, canvas.height / 2);
-            if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-            ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
-            ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
-            ctx.restore();
-            drawChurchLogoOnCanvas(ctx, canvas.width, canvas.height, logoImgRef.current, logoConfigRef.current);
+            if (cancelled || encoding) return;
+            const canvas = stageCanvasRef.current;
+            if (!canvas || canvas.width < 2 || canvas.height < 2) return;
 
             encoding = true;
             canvas.toBlob(
@@ -459,17 +502,13 @@ export default function App() {
             cancelled = true;
             window.clearInterval(timer);
         };
-    }, [framePumpActive, mirrorH, flipV, rotation]);
+    }, [framePumpActive]);
 
     // --------------------------------------------------
     // LOCAL RECORDING & SNAPSHOT
     // --------------------------------------------------
 
     const stopRecording = useCallback(() => {
-        if (recordingTimerRef.current !== null) {
-            window.clearInterval(recordingTimerRef.current);
-            recordingTimerRef.current = null;
-        }
         const recorder = recorderRef.current;
         if (recorder && recorder.state !== 'inactive') {
             recorder.stop();
@@ -484,9 +523,8 @@ export default function App() {
             stopRecording();
             return;
         }
-        const stream = remoteStreamRef.current;
-        const video = videoRef.current;
-        if (!stream || !video || typeof MediaRecorder === 'undefined') {
+        const recordStream = getCompositedOutputStream();
+        if (!recordStream || typeof MediaRecorder === 'undefined') {
             showToast('Recording unavailable');
             return;
         }
@@ -499,38 +537,7 @@ export default function App() {
         ].find(type => MediaRecorder.isTypeSupported(type));
 
         try {
-            // Composite live video + filters + minimal church logo so recordings carry the ministry brand.
-            const recCanvas = document.createElement('canvas');
-            const swap = rotation % 180 !== 0;
-            recCanvas.width = Math.max(2, swap ? video.videoHeight : video.videoWidth) || 1280;
-            recCanvas.height = Math.max(2, swap ? video.videoWidth : video.videoHeight) || 720;
-            const recCtx = recCanvas.getContext('2d');
-
-            const drawRecordingFrame = () => {
-                if (!recCtx || !video || video.readyState < 2 || video.videoWidth === 0) return;
-                const s = rotation % 180 !== 0;
-                const tw = s ? video.videoHeight : video.videoWidth;
-                const th = s ? video.videoWidth : video.videoHeight;
-                if (recCanvas.width !== tw || recCanvas.height !== th) {
-                    recCanvas.width = tw;
-                    recCanvas.height = th;
-                }
-                recCtx.save();
-                recCtx.filter = previewStyleRef.current.filter;
-                recCtx.translate(recCanvas.width / 2, recCanvas.height / 2);
-                if (rotation !== 0) recCtx.rotate((rotation * Math.PI) / 180);
-                recCtx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
-                recCtx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
-                recCtx.restore();
-                drawChurchLogoOnCanvas(recCtx, recCanvas.width, recCanvas.height, logoImgRef.current, logoConfigRef.current);
-            };
-
-            drawRecordingFrame();
-            const recordStream = recCanvas.captureStream ? recCanvas.captureStream(30) : stream;
-            if (recCanvas.captureStream) {
-                recordingTimerRef.current = window.setInterval(drawRecordingFrame, 33);
-            }
-
+            drawStageFrame();
             recordedChunksRef.current = [];
             const recorder = new MediaRecorder(recordStream, {
                 mimeType,
@@ -559,7 +566,7 @@ export default function App() {
             console.error('[Recorder] Failed to start:', error);
             showToast('Unable to start recording');
         }
-    }, [flipV, isRecording, mirrorH, rotation, showToast, stopRecording]);
+    }, [drawStageFrame, getCompositedOutputStream, isRecording, showToast, stopRecording]);
 
     useEffect(() => {
         if (!isRecording) return;
@@ -570,34 +577,18 @@ export default function App() {
     }, [isRecording]);
 
     const captureSnapshot = useCallback(() => {
-        const video = videoRef.current;
-        if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+        const canvas = stageCanvasRef.current;
+        if (!drawStageFrame() || !canvas || canvas.width < 2 || canvas.height < 2) {
             showToast('No video frame to capture');
             return;
         }
-        const canvas = document.createElement('canvas');
-        const swap = rotation % 180 !== 0;
-        canvas.width = swap ? video.videoHeight : video.videoWidth;
-        canvas.height = swap ? video.videoWidth : video.videoHeight;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        ctx.save();
-        ctx.filter = previewFilter;
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-        ctx.scale(mirrorH ? -1 : 1, flipV ? -1 : 1);
-        ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
-        ctx.restore();
-        drawChurchLogoOnCanvas(ctx, canvas.width, canvas.height, logoImgRef.current, logoConfigRef.current);
-
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const link = document.createElement('a');
         link.href = canvas.toDataURL('image/png');
         link.download = `mahanaim-snapshot-${timestamp}.png`;
         link.click();
         showToast('Snapshot saved (.png)');
-    }, [flipV, mirrorH, previewFilter, rotation, showToast]);
+    }, [drawStageFrame, showToast]);
 
     // --------------------------------------------------
     // CLOSE WEBRTC
@@ -626,6 +617,8 @@ export default function App() {
 
         peerConnectionRef.current = null;
         remoteStreamRef.current = null;
+        outputStreamRef.current?.getTracks().forEach(t => t.stop());
+        outputStreamRef.current = null;
         sessionIdRef.current = null;
         pendingIceCandidatesRef.current = [];
         previousBytesRef.current = 0;
@@ -688,9 +681,11 @@ export default function App() {
                     });
                 }
 
-                // Publish live track to all waiting OBS Browser Source viewers.
+                // Publish composited stream (with transparent church logo baked into video)
+                // to all waiting OBS Browser Source & Projector viewers.
+                const composited = getCompositedOutputStream() ?? stream;
                 for (const viewerId of obsViewersRef.current) {
-                    void publishStreamToObsViewer(viewerId, stream);
+                    void publishStreamToObsViewer(viewerId, composited);
                 }
 
                 setStreamStatus('Receiving camera stream');
@@ -753,7 +748,7 @@ export default function App() {
             console.error('[WebRTC] Failed to start:', error);
             setStreamStatus('Unable to start video connection');
         }
-    }, [closeWebRTC, publishStreamToObsViewer]);
+    }, [closeWebRTC, getCompositedOutputStream, publishStreamToObsViewer]);
 
     // --------------------------------------------------
     // ANDROID SIGNALING MESSAGES
@@ -1133,11 +1128,17 @@ export default function App() {
                                 autoPlay
                                 playsInline
                                 muted
+                                className="hidden-source-video"
+                            />
+
+                            <canvas
+                                ref={stageCanvasRef}
+                                width={1280}
+                                height={720}
                                 className="live-video"
                                 style={{
                                     display: isStreaming ? 'block' : 'none',
-                                    filter: previewFilter,
-                                    transform: previewTransform,
+                                    transform: previewZoom !== 1 ? `scale(${previewZoom})` : undefined,
                                 }}
                             />
 
@@ -1168,22 +1169,6 @@ export default function App() {
                                     className="focus-reticle"
                                     style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
                                 />
-                            )}
-
-                            {isStreaming && (
-                                <div
-                                    className={`stream-logo-bug ${logoConfig.backdrop ? '' : 'stream-logo-bug--bare'}`}
-                                    style={{
-                                        top: logoConfig.position.startsWith('top') ? '2.5%' : 'auto',
-                                        bottom: logoConfig.position.startsWith('bottom') ? '2.5%' : 'auto',
-                                        left: logoConfig.position.endsWith('left') ? '2%' : 'auto',
-                                        right: logoConfig.position.endsWith('right') ? '2%' : 'auto',
-                                        width: `${LOGO_WIDTH_PERCENT[logoConfig.size]}%`,
-                                        opacity: logoConfig.opacity,
-                                    }}
-                                >
-                                    <img src={churchLogoUrl} alt="Mahanaim Gospel Ministries" />
-                                </div>
                             )}
 
                             {isStreaming && (

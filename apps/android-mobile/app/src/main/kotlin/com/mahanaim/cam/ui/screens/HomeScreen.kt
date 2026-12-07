@@ -820,23 +820,16 @@ private fun LiveCameraStudio(
                     )
                 }
 
-                // Minimal Mahanaim Gospel Ministries stream logo badge
-                Surface(
+                // Pure transparent Mahanaim Gospel Ministries logo (no background box)
+                Image(
+                    painter = painterResource(id = R.drawable.church_logo),
+                    contentDescription = "Mahanaim Gospel Ministries",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(12.dp),
-                    color = Color(0xE6FFFFFF),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.church_logo),
-                        contentDescription = "Mahanaim Gospel Ministries",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .height(26.dp)
-                    )
-                }
+                        .padding(14.dp)
+                        .height(34.dp)
+                )
             }
 
             Spacer(modifier = Modifier.height(12.dp))

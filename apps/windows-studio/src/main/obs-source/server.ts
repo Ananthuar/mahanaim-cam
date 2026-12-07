@@ -53,36 +53,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       object-fit: contain;
       background: #000;
     }
-    #church-logo-bug {
-      position: fixed;
-      z-index: 10;
-      right: 2%;
-      bottom: 2.5%;
-      width: 11%;
-      min-width: 96px;
-      max-width: 320px;
-      padding: 6px 10px;
-      border-radius: 10px;
-      background: rgba(255, 255, 255, 0.88);
-      backdrop-filter: blur(8px);
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-      opacity: 0.92;
-      pointer-events: none;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    #church-logo-bug.no-backdrop {
-      background: transparent;
-      backdrop-filter: none;
-      box-shadow: none;
-      padding: 0;
-    }
-    #church-logo-bug img {
-      width: 100%;
-      height: auto;
-      display: block;
-    }
     #standby {
       position: fixed;
       inset: 0;
@@ -95,16 +65,11 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       text-align: center;
       gap: 14px;
     }
-    .standby-logo {
-      background: rgba(255, 255, 255, 0.92);
-      padding: 12px 20px;
-      border-radius: 14px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
-    }
     .standby-logo img {
-      width: 180px;
+      width: 210px;
       height: auto;
       display: block;
+      filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.45));
     }
     .subtitle { font-size: 13px; color: #8fa0b5; }
   </style>
@@ -112,9 +77,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
 <body>
   <div id="video-container">
     <video id="remote-video" autoplay playsinline muted></video>
-    <div id="church-logo-bug">
-      <img src="/church-logo.png" alt="Mahanaim Gospel Ministries" />
-    </div>
   </div>
   <div id="standby">
     <div class="standby-logo">
@@ -129,7 +91,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       const container = document.getElementById('video-container');
       const standby = document.getElementById('standby');
       const statusText = document.getElementById('status-text');
-      const logoBug = document.getElementById('church-logo-bug');
 
       const transparentStandby = params.get('bg') === 'transparent' || params.get('standby') === '0';
       if (params.get('fit') === 'cover') {
@@ -137,24 +98,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
       }
       if (transparentStandby) {
         standby.style.display = 'none';
-      }
-
-      const SIZE_MAP = { sm: '11%', md: '15%', lg: '20%' };
-
-      function applyLogoConfig(cfg) {
-        if (!logoBug || !cfg) return;
-        const pos = cfg.position || 'bottom-right';
-        logoBug.style.top = pos.startsWith('top') ? '2.5%' : 'auto';
-        logoBug.style.bottom = pos.startsWith('bottom') ? '2.5%' : 'auto';
-        logoBug.style.left = pos.endsWith('left') ? '2%' : 'auto';
-        logoBug.style.right = pos.endsWith('right') ? '2%' : 'auto';
-        logoBug.style.width = SIZE_MAP[cfg.size] || '11%';
-        logoBug.style.opacity = String(typeof cfg.opacity === 'number' ? cfg.opacity : 0.92);
-        if (cfg.backdrop === false) {
-          logoBug.classList.add('no-backdrop');
-        } else {
-          logoBug.classList.remove('no-backdrop');
-        }
       }
 
       let ws = null;
@@ -257,11 +200,6 @@ const OBS_SOURCE_HTML = `<!DOCTYPE html>
                 sdpMid: msg.sdpMid,
                 sdpMLineIndex: msg.sdpMLineIndex
               });
-            } else if (msg.type === 'STYLE_UPDATE') {
-              if (typeof msg.filter === 'string') video.style.filter = msg.filter;
-              if (typeof msg.transform === 'string') video.style.transform = msg.transform;
-            } else if (msg.type === 'LOGO_UPDATE') {
-              applyLogoConfig(msg);
             } else if (msg.type === 'STREAM_STOPPED') {
               closePeer();
               showStandby('Waiting for camera stream…');

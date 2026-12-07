@@ -12,18 +12,19 @@ export const defaultStreamLogoConfig: StreamLogoConfig = {
     position: 'bottom-right',
     size: 'sm',
     opacity: 0.92,
-    backdrop: true,
+    backdrop: false,
 };
 
 export const LOGO_WIDTH_PERCENT: Record<LogoSize, number> = {
-    sm: 11,
-    md: 15,
-    lg: 20,
+    sm: 14,
+    md: 19,
+    lg: 25,
 };
 
 /**
- * Draws the minimal Mahanaim Gospel Ministries logo onto a 2D video canvas
- * (used for OBS Media Source /video, Virtual Camera, Snapshots, and Recordings).
+ * Draws the transparent Mahanaim Gospel Ministries PNG logo directly inside
+ * the video frame pixels (never outside in letterbox bars), just like a
+ * broadcast watermark.
  */
 export function drawChurchLogoOnCanvas(
     ctx: CanvasRenderingContext2D,
@@ -36,11 +37,16 @@ export function drawChurchLogoOnCanvas(
         return;
     }
 
-    const widthRatio = (LOGO_WIDTH_PERCENT[config.size] ?? 11) / 100;
-    const drawW = Math.round(canvasWidth * widthRatio);
-    const drawH = Math.round((drawW * logoImg.naturalHeight) / logoImg.naturalWidth);
+    // Scale relative to the shorter or wider edge so both landscape and portrait
+    // video frames keep the logo proportional and cleanly inside the picture.
+    const refWidth = Math.min(canvasWidth, Math.round(canvasHeight * (16 / 9)));
+    const widthRatio = (LOGO_WIDTH_PERCENT[config.size] ?? 14) / 100;
+    const drawW = Math.max(48, Math.round(refWidth * widthRatio));
+    const drawH = Math.max(24, Math.round((drawW * logoImg.naturalHeight) / logoImg.naturalWidth));
 
-    const margin = Math.max(12, Math.round(canvasWidth * 0.02));
+    const marginX = Math.max(10, Math.round(canvasWidth * 0.022));
+    const marginY = Math.max(10, Math.round(canvasHeight * 0.025));
+
     const padX = config.backdrop ? Math.max(8, Math.round(drawW * 0.07)) : 0;
     const padY = config.backdrop ? Math.max(5, Math.round(drawH * 0.09)) : 0;
     const boxW = drawW + padX * 2;
@@ -48,8 +54,8 @@ export function drawChurchLogoOnCanvas(
 
     const isRight = config.position.endsWith('right');
     const isBottom = config.position.startsWith('bottom');
-    const x = isRight ? canvasWidth - margin - boxW : margin;
-    const y = isBottom ? canvasHeight - margin - boxH : margin;
+    const x = isRight ? canvasWidth - marginX - boxW : marginX;
+    const y = isBottom ? canvasHeight - marginY - boxH : marginY;
 
     ctx.save();
     ctx.filter = 'none';
@@ -57,10 +63,10 @@ export function drawChurchLogoOnCanvas(
 
     if (config.backdrop) {
         const radius = Math.max(8, Math.round(boxH * 0.16));
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
-        ctx.shadowBlur = 12;
-        ctx.shadowOffsetY = 3;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
 
         ctx.beginPath();
         ctx.moveTo(x + radius, y);
@@ -78,6 +84,12 @@ export function drawChurchLogoOnCanvas(
         ctx.shadowColor = 'transparent';
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
+    } else {
+        // Pure background-less transparent PNG with a subtle edge shadow for clarity.
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.28)';
+        ctx.shadowBlur = 4;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 1;
     }
 
     ctx.drawImage(logoImg, x + padX, y + padY, drawW, drawH);

@@ -547,6 +547,14 @@ button:disabled {
         #070a10;
 }
 
+.hidden-source-video {
+    position: absolute;
+    width: 2px;
+    height: 2px;
+    opacity: 0.001;
+    pointer-events: none;
+}
+
 .live-video {
     width: 100%;
     height: 100%;
