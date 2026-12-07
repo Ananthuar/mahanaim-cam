@@ -66,7 +66,7 @@ function isPrivateIPv4(address: string): boolean {
 
 export class SignalingServer {
     private _wss: WebSocketServer | null = null;
-    private readonly _port: number;
+    private _port: number;
 
     private _connectionCount = 0;
     private _clientCounter = 0;
@@ -145,21 +145,22 @@ export class SignalingServer {
     // START SERVER
     // --------------------------------------------------
 
-    start(): Promise<void> {
-        return new Promise((resolve, reject) => {
-            if (this._wss) {
-                resolve();
-                return;
-            }
+    start(maxPortAttempts = 20): Promise<void> {
+        if (this._wss) return Promise.resolve();
+        return this.listenWithFallback(this._port, maxPortAttempts);
+    }
 
+    private listenWithFallback(port: number, remainingAttempts: number): Promise<void> {
+        return new Promise((resolve, reject) => {
             const server = new WebSocketServer({
-                port: this._port,
+                port,
                 host: HOST,
             });
 
             this._wss = server;
 
             server.once('listening', () => {
+                this._port = port;
                 this.log(`Listening on ${HOST}:${this._port}`);
 
                 const addresses = getLanIPv4Addresses();
@@ -177,15 +178,24 @@ export class SignalingServer {
                 resolve();
             });
 
-            server.on('error', (err: Error) => {
+            server.on('error', (err: NodeJS.ErrnoException) => {
+                if (this._wss === server) {
+                    this._wss = null;
+                }
+
+                if (
+                    (err.code === 'EADDRINUSE' || err.code === 'EACCES') &&
+                    remainingAttempts > 1
+                ) {
+                    this.log(`Port ${port} unavailable (${err.code}), trying ${port + 1}...`);
+                    resolve(this.listenWithFallback(port + 1, remainingAttempts - 1));
+                    return;
+                }
+
                 console.error(
                     '[SignalingServer] Server error:',
                     err.message
                 );
-
-                if (this._wss === server) {
-                    this._wss = null;
-                }
 
                 reject(err);
             });
@@ -470,6 +480,10 @@ export class SignalingServer {
             this._pairedSocket !== null &&
             this._pairedSocket.readyState === WebSocket.OPEN
         );
+    }
+
+    get port(): number {
+        return this._port;
     }
 
     get isRunning(): boolean {

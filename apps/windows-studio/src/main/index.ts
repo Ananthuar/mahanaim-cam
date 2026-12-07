@@ -12,19 +12,32 @@ import { VirtualCameraManager } from './obs-source/virtual-camera';
 
 import type { SignalingMessage } from '@mahanaim-cam/protocol';
 
-// Server configuration
-const SIGNALING_PORT = 8765;
-const OBS_SOURCE_PORT = 8766;
+// Server configuration (defaults; automatically fall back if port is busy)
+const DEFAULT_SIGNALING_PORT = 8765;
+const DEFAULT_OBS_SOURCE_PORT = 8766;
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
+
+// Prevent duplicate instances on Windows (which previously caused EADDRINUSE crashes)
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+    app.quit();
+}
 
 // Application references
 let mainWindow: BrowserWindow | null = null;
 let projectorWindow: BrowserWindow | null = null;
 
-const signalingServer = new SignalingServer(SIGNALING_PORT);
-const obsServer = new ObsSourceServer(OBS_SOURCE_PORT);
+const signalingServer = new SignalingServer(DEFAULT_SIGNALING_PORT);
+const obsServer = new ObsSourceServer(DEFAULT_OBS_SOURCE_PORT);
 const virtualCamera = new VirtualCameraManager();
+
+app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+    }
+});
 
 // --------------------------------------------------
 // ANDROID, OBS & VIRTUAL CAMERA FORWARDING
@@ -55,8 +68,8 @@ virtualCamera.setStatusHandler((status) => {
 // Get desktop connection information
 ipcMain.handle('connection:get-info', () => {
     return {
-        signalingPort: SIGNALING_PORT,
-        obsSourcePort: OBS_SOURCE_PORT,
+        signalingPort: signalingServer.port,
+        obsSourcePort: obsServer.port,
         lanAddresses: getLanIPv4Addresses(),
         signalingRunning: signalingServer.isRunning,
     };
@@ -153,7 +166,7 @@ ipcMain.handle('projector:open', () => {
         },
     });
 
-    projectorWindow.loadURL(`http://localhost:${OBS_SOURCE_PORT}`);
+    projectorWindow.loadURL(`http://localhost:${obsServer.port}`);
     projectorWindow.on('closed', () => {
         projectorWindow = null;
     });
@@ -225,6 +238,7 @@ function createWindow(): void {
 // --------------------------------------------------
 
 app.whenReady().then(async () => {
+    if (!gotSingleInstanceLock) return;
     console.log('[Main] Electron app ready');
 
     // Start signaling server
@@ -232,14 +246,14 @@ app.whenReady().then(async () => {
         await signalingServer.start();
 
         console.log(
-            `[Main] Signaling server started on ws://localhost:${SIGNALING_PORT}`
+            `[Main] Signaling server started on ws://localhost:${signalingServer.port}`
         );
 
         const addresses = getLanIPv4Addresses();
 
         addresses.forEach((address) => {
             console.log(
-                `[Main] Android connection: ws://${address}:${SIGNALING_PORT}`
+                `[Main] Android connection: ws://${address}:${signalingServer.port}`
             );
         });
     } catch (err) {
@@ -254,7 +268,7 @@ app.whenReady().then(async () => {
         await obsServer.start();
 
         console.log(
-            `[Main] OBS Source server started on http://localhost:${OBS_SOURCE_PORT}`
+            `[Main] OBS Source server started on http://localhost:${obsServer.port}`
         );
     } catch (err) {
         console.error(
@@ -297,7 +311,7 @@ app.on('window-all-closed', async () => {
 app.on('web-contents-created', (_event, contents) => {
     contents.on('will-navigate', (event, url) => {
         if (
-            url.startsWith(`http://localhost:${OBS_SOURCE_PORT}`) ||
+            url.startsWith(`http://localhost:${obsServer.port}`) ||
             (isDev && url.startsWith('http://localhost:5173'))
         ) {
             return;

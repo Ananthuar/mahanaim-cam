@@ -316,7 +316,7 @@ function loadChurchLogo(): Buffer | null {
 export class ObsSourceServer {
     private _server: http.Server | null = null;
     private _wss: WebSocketServer | null = null;
-    private readonly _port: number;
+    private _port: number;
     private _viewerCounter = 0;
     private readonly _viewers = new Map<string, WebSocket>();
     private readonly _mjpegClients = new Set<http.ServerResponse>();
@@ -381,6 +381,10 @@ export class ObsSourceServer {
         }
     }
 
+    get port(): number {
+        return this._port;
+    }
+
     getViewerIds(): string[] {
         return [...this._viewers.keys()];
     }
@@ -397,9 +401,13 @@ export class ObsSourceServer {
         });
     }
 
-    start(): Promise<void> {
+    start(maxPortAttempts = 20): Promise<void> {
+        return this.listenWithFallback(this._port, maxPortAttempts);
+    }
+
+    private listenWithFallback(port: number, remainingAttempts: number): Promise<void> {
         return new Promise((resolve, reject) => {
-            this._server = http.createServer((req, res) => {
+            const server = http.createServer((req, res) => {
                 const pathname = (req.url ?? '/').split('?')[0];
 
                 if (pathname === '/church-logo.png') {
@@ -472,61 +480,76 @@ export class ObsSourceServer {
                 res.end(OBS_SOURCE_HTML);
             });
 
-            this._wss = new WebSocketServer({
-                server: this._server,
-                path: '/ws',
-            });
-
-            this._wss.on('connection', (ws: WebSocket) => {
-                this._viewerCounter += 1;
-                const viewerId = `obs-${this._viewerCounter}`;
-                this._viewers.set(viewerId, ws);
-
-                console.log(`[ObsSourceServer] Viewer connected: ${viewerId} (total=${this._viewers.size})`);
-                if (this._lastLogoConfig) {
-                    ws.send(JSON.stringify(this._lastLogoConfig));
+            server.once('error', (err: NodeJS.ErrnoException) => {
+                if (
+                    (err.code === 'EADDRINUSE' || err.code === 'EACCES') &&
+                    remainingAttempts > 1
+                ) {
+                    console.warn(`[ObsSourceServer] Port ${port} unavailable (${err.code}), trying ${port + 1}...`);
+                    resolve(this.listenWithFallback(port + 1, remainingAttempts - 1));
+                    return;
                 }
-                this._onSignal?.({ viewerId, type: 'VIEWER_JOINED' });
-
-                ws.on('message', (data: Buffer) => {
-                    try {
-                        const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
-                        const type = parsed.type;
-                        if (type === 'SDP_ANSWER' && typeof parsed.sdp === 'string') {
-                            this._onSignal?.({ viewerId, type: 'SDP_ANSWER', sdp: parsed.sdp });
-                        } else if (type === 'ICE_CANDIDATE' && typeof parsed.candidate === 'string') {
-                            this._onSignal?.({
-                                viewerId,
-                                type: 'ICE_CANDIDATE',
-                                candidate: parsed.candidate,
-                                sdpMid: typeof parsed.sdpMid === 'string' ? parsed.sdpMid : null,
-                                sdpMLineIndex: typeof parsed.sdpMLineIndex === 'number' ? parsed.sdpMLineIndex : null,
-                            });
-                        } else if (type === 'OBS_TALLY') {
-                            this._onSignal?.({
-                                viewerId,
-                                type: 'OBS_TALLY',
-                                active: Boolean(parsed.active),
-                            });
-                        }
-                    } catch {
-                        // Ignore malformed viewer frames.
-                    }
-                });
-
-                ws.on('close', () => {
-                    this._viewers.delete(viewerId);
-                    console.log(`[ObsSourceServer] Viewer disconnected: ${viewerId} (total=${this._viewers.size})`);
-                    this._onSignal?.({ viewerId, type: 'VIEWER_LEFT' });
-                });
-            });
-
-            this._server.on('error', (err: Error) => {
                 console.error('[ObsSourceServer] Error:', err.message);
                 reject(err);
             });
 
-            this._server.listen(this._port, '0.0.0.0', () => {
+            server.listen(port, '0.0.0.0', () => {
+                this._port = port;
+                this._server = server;
+
+                // Attach WebSocketServer ONLY after HTTP bind succeeds so bind errors
+                // are never re-emitted as uncaught exceptions on the WebSocketServer.
+                const wss = new WebSocketServer({ server, path: '/ws' });
+                this._wss = wss;
+
+                wss.on('error', (err: Error) => {
+                    console.error('[ObsSourceServer] WebSocket server error:', err.message);
+                });
+
+                wss.on('connection', (ws: WebSocket) => {
+                    this._viewerCounter += 1;
+                    const viewerId = `obs-${this._viewerCounter}`;
+                    this._viewers.set(viewerId, ws);
+
+                    console.log(`[ObsSourceServer] Viewer connected: ${viewerId} (total=${this._viewers.size})`);
+                    if (this._lastLogoConfig) {
+                        ws.send(JSON.stringify(this._lastLogoConfig));
+                    }
+                    this._onSignal?.({ viewerId, type: 'VIEWER_JOINED' });
+
+                    ws.on('message', (data: Buffer) => {
+                        try {
+                            const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+                            const type = parsed.type;
+                            if (type === 'SDP_ANSWER' && typeof parsed.sdp === 'string') {
+                                this._onSignal?.({ viewerId, type: 'SDP_ANSWER', sdp: parsed.sdp });
+                            } else if (type === 'ICE_CANDIDATE' && typeof parsed.candidate === 'string') {
+                                this._onSignal?.({
+                                    viewerId,
+                                    type: 'ICE_CANDIDATE',
+                                    candidate: parsed.candidate,
+                                    sdpMid: typeof parsed.sdpMid === 'string' ? parsed.sdpMid : null,
+                                    sdpMLineIndex: typeof parsed.sdpMLineIndex === 'number' ? parsed.sdpMLineIndex : null,
+                                });
+                            } else if (type === 'OBS_TALLY') {
+                                this._onSignal?.({
+                                    viewerId,
+                                    type: 'OBS_TALLY',
+                                    active: Boolean(parsed.active),
+                                });
+                            }
+                        } catch {
+                            // Ignore malformed viewer frames.
+                        }
+                    });
+
+                    ws.on('close', () => {
+                        this._viewers.delete(viewerId);
+                        console.log(`[ObsSourceServer] Viewer disconnected: ${viewerId} (total=${this._viewers.size})`);
+                        this._onSignal?.({ viewerId, type: 'VIEWER_LEFT' });
+                    });
+                });
+
                 console.log(`[ObsSourceServer] Serving OBS source at http://localhost:${this._port} (MJPEG: /video)`);
                 resolve();
             });
