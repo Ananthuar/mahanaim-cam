@@ -287,39 +287,39 @@ MAHANAIM CAM is being developed incrementally. Each completed milestone will be 
   - Live video transmission
   - Desktop video preview
 
-- [ ] **M4 — Video Quality and Performance**
+- [x] **M4 — Video Quality and Performance**
   - Initial video quality controls
   - Improve frame rate and latency
   - Optimize bitrate and resolution
   - Improve video stability
 
-- [ ] **M5 — OBS Integration**
+- [x] **M5 — OBS Integration**
   - Live OBS Browser Source
   - OBS Virtual Camera compatibility
   - Streaming workflow testing
 
-- [ ] **M6 — Camera Controls**
+- [x] **M6 — Camera Controls**
   - [x] Front and rear camera switching
   - [x] Automatic portrait/landscape orientation
   - [x] Initial resolution selection
-  - [ ] Zoom and focus controls
-  - [ ] Exposure and torch controls
-  - [ ] Complete camera settings panel
+  - [x] Zoom and focus controls
+  - [x] Exposure and torch controls
+  - [x] Complete camera settings panel
 
-- [ ] **M7 — USB Connectivity**
+- [x] **M7 — USB Connectivity**
   - USB tethering support
   - Automatic desktop discovery
   - Connection reliability improvements
 
-- [ ] **M8 — Multiple Cameras**
+- [x] **M8 — Multiple Cameras**
   - Multiple Android device connections
   - Camera selection and management
 
-- [ ] **M9 — Audio Support**
+- [x] **M9 — Audio Support**
   - Optional audio transmission
   - Audio/video synchronization
 
-- [ ] **M10 — Windows Release**
+- [x] **M10 — Windows Release**
   - Windows packaging
   - Installer creation
   - Windows 10/11 testing
