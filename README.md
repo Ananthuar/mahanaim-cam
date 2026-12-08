@@ -334,9 +334,16 @@ Please read [AGENTS.md](./AGENTS.md) for project conventions and architecture co
 
 ---
 
-## License
+## 📄 License
 
-MIT License. See [LICENSE](./LICENSE).
+Mahanaim Cam is free and open-source software licensed under the
+[MIT License](LICENSE).
+
+All application features are available free of charge.
+
+The branding and logo of Mahanaim Gospel Ministries International
+are excluded from the MIT License. See the
+[Branding Notice](BRANDING.md) for details.
 
 ---
 
